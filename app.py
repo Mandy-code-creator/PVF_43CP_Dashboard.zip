@@ -219,7 +219,7 @@ def normalize_edits(d):
 
 def metrics(d):
     n=len(d); valid=d['試塗次數'].dropna(); first=d['首次試塗結果']; f=first.isin(['OK','NG','特採','特採待確認']); r=d['重複試塗'].isin(['是','否']); t=d[MIN].dropna(); order=d['訂單號碼'].fillna('').astype(str).str.strip(); pct=lambda x,y: 100*x/y if y else np.nan
-    o={'訂單數':order[order.ne('')].nunique(),'試塗案件數':n,'次數有效N':len(valid),'首次結果有效N':int(f.sum()),'重複試塗有效N':int(r.sum()),'停機時間有效N':len(t),'首次試塗合格率 (%)':pct(first.eq('OK').sum(),f.sum()),'重複試塗率 (%)':pct(d['重複試塗'].eq('是').sum(),r.sum())}
+    o={'訂單數':order[order.ne('')].nunique(),'試塗案件數':n,'試塗次數確認件數':len(valid),'首次結果確認件數':int(f.sum()),'重複試塗確認件數':int(r.sum()),'有效停機紀錄件數':len(t),'首次試塗合格率 (%)':pct(first.eq('OK').sum(),f.sum()),'重複試塗率 (%)':pct(d['重複試塗'].eq('是').sum(),r.sum())}
     for label,mask in [('1次',valid.eq(1)),('2次',valid.eq(2)),('3次',valid.eq(3)),('≥4次',valid.ge(4))]: o[label+'案件數']=int(mask.sum()); o[label+'比例 (%)']=pct(mask.sum(),len(valid))
     o.update({'總停機時間 (hr)':t.sum()/60 if len(t) else np.nan,'平均停機時間 (min)':t.mean(),'停機時間中位數 (min)':t.median(),'最長停機時間 (min)':t.max(),'待確認案件數':int(d['資料狀態'].ne('已確認').sum()),'特採待核對案件數':int(first.isin(['特採','特採待確認']).sum())}); return o
 
@@ -251,7 +251,7 @@ def excel_bytes(tables):
 KPI=['訂單數','試塗案件數','首次試塗合格率 (%)','重複試塗率 (%)','總停機時間 (hr)','平均停機時間 (min)','停機時間中位數 (min)','最長停機時間 (min)']
 RATES=['首次試塗合格率 (%)','重複試塗率 (%)']+[x+'比例 (%)' for x in ['1次','2次','3次','≥4次']]
 TIME=['平均停機時間 (min)','停機時間中位數 (min)','最長停機時間 (min)']
-NAMES=['訂單數','試塗案件數','次數有效N','首次結果有效N','重複試塗有效N','停機時間有效N']+RATES+['總停機時間 (hr)']+TIME+['待確認案件數','特採待核對案件數']
+NAMES=['訂單數','試塗案件數','試塗次數確認件數','首次結果確認件數','重複試塗確認件數','有效停機紀錄件數']+RATES+['總停機時間 (hr)']+TIME+['待確認案件數','特採待核對案件數']
 COLORS=['#637b91','#287eae','#188374','#d89b41','#c56b61']
 
 def fmt(x):
@@ -280,14 +280,14 @@ def savings(d,phases):
         a,b=[phases[i] for i in pair]
         for key,g in work.groupby('比較群組'):
             before=g.loc[g['改善階段'].eq(a),MIN]; after=g.loc[g['改善階段'].eq(b),MIN]
-            rows.append({'比較階段':a+' → '+b,'比較群組':key,'改善前N':len(before),'改善後N':len(after),'改善前平均(min)':before.mean(),'改善後平均(min)':after.mean(),'預估節省(hr)':(before.mean()-after.mean())*len(after)/60 if len(before) and len(after) else np.nan})
+            rows.append({'比較階段':a+' → '+b,'比較群組':key,'改善前有效件數':len(before),'改善後有效件數':len(after),'改善前平均(min)':before.mean(),'改善後平均(min)':after.mean(),'預估節省(hr)':(before.mean()-after.mean())*len(after)/60 if len(before) and len(after) else np.nan})
     return pd.DataFrame(rows)
 
 def paint_comparison(d,field,phases):
     rows=[]; d=d[d[field].fillna('').ne('')].copy(); d=d[~d[field].str.contains(' / ',regex=False,na=False)]
     for key,g in d.groupby(field):
         before,after=[metrics(g[g['改善階段']==p]) for p in [phases[0],phases[-1]]]; x=before[TIME[0]]; y=after[TIME[0]]
-        rows.append({field:key,'改善前案件數':before['試塗案件數'],'改善後案件數':after['試塗案件數'],'改善前首次有效N':before['首次結果有效N'],'改善後首次有效N':after['首次結果有效N'],'改善前停機有效N':before['停機時間有效N'],'改善後停機有效N':after['停機時間有效N'],'改善前首次合格率 (%)':before[RATES[0]],'改善後首次合格率 (%)':after[RATES[0]],'首次合格率變化 (pp)':after[RATES[0]]-before[RATES[0]],'改善前平均停機(min)':x,'改善後平均停機(min)':y,'平均停機改善率 (%)':(x-y)/x*100 if pd.notna(x) and x>0 else np.nan})
+        rows.append({field:key,'改善前案件數':before['試塗案件數'],'改善後案件數':after['試塗案件數'],'改善前首次結果確認件數':before['首次結果確認件數'],'改善後首次結果確認件數':after['首次結果確認件數'],'改善前有效停機紀錄件數':before['有效停機紀錄件數'],'改善後有效停機紀錄件數':after['有效停機紀錄件數'],'改善前首次合格率 (%)':before[RATES[0]],'改善後首次合格率 (%)':after[RATES[0]],'首次合格率變化 (pp)':after[RATES[0]]-before[RATES[0]],'改善前平均停機(min)':x,'改善後平均停機(min)':y,'平均停機改善率 (%)':(x-y)/x*100 if pd.notna(x) and x>0 else np.nan})
     return pd.DataFrame(rows)
 
 def reason_table(d, phases):
@@ -295,7 +295,7 @@ def reason_table(d, phases):
     for p in phases:
         g=d[d['改善階段'].eq(p)]; known=g['異常標籤'].fillna('').ne('') | g['首次試塗結果'].eq('OK')
         for r in REASONS:
-            count=int(g['異常標籤'].fillna('').str.split(' / ').map(lambda x:r in x).sum()); out.append({'改善階段':p,'異常類別':r,'案件數':count,'可辨識案件N':int(known.sum()),'全部案件N':len(g),'異常發生率 (%)':100*count/known.sum() if known.sum() else np.nan})
+            count=int(g['異常標籤'].fillna('').str.split(' / ').map(lambda x:r in x).sum()); out.append({'改善階段':p,'異常類別':r,'案件數':count,'可辨識案件數':int(known.sum()),'全部案件數':len(g),'異常發生率 (%)':100*count/known.sum() if known.sum() else np.nan})
     return pd.DataFrame(out)
 
 def word_bytes(tables,figures,settings):
@@ -356,11 +356,54 @@ def add_word_table(doc,d):
         for i,v in enumerate(r): cells[i].text=fmt(v)
 
 
+
+def style_chart(name, fig):
+    """Shared large-format chart styling; does not change KPI data or axes ranges."""
+    font='Microsoft JhengHei, Noto Sans CJK TC, PingFang TC, Arial, sans-serif'
+    traces=list(fig.data)
+    categories=[]
+    for t in traces:
+        xs=getattr(t,'x',None)
+        if xs is not None:
+            categories.extend(str(x) for x in xs if isinstance(x,str))
+    ncat=len(set(categories))
+    long_labels=max((len(x) for x in categories),default=0)>12
+    rotate=ncat>12 or (ncat>6 and long_labels)
+    legend_rows=max(1,(len(traces)+2)//3)
+    fig.update_layout(
+        title=dict(text=name,font=dict(size=24),x=0.02,xanchor='left'),
+        template='plotly_white',colorway=COLORS,autosize=True,
+        height=700 if rotate else 640,
+        font=dict(family=font,size=16,color='#203344'),
+        margin=dict(l=75,r=85,t=85,b=145 if rotate else 105+24*(legend_rows-1)),
+        legend=dict(orientation='h',x=0.5,xanchor='center',y=1.02,yanchor='bottom',font=dict(size=15)),
+        paper_bgcolor='#ffffff',plot_bgcolor='#ffffff',
+        hoverlabel=dict(font=dict(size=16,family=font)),
+        uniformtext=dict(minsize=13,mode='hide'))
+    # Reserve space for the legend above the plotting area, below the title.
+    fig.update_layout(margin_t=125+22*(legend_rows-1))
+    fig.update_xaxes(showline=True,mirror=True,linecolor='#8996a3',linewidth=1,
+                     tickfont=dict(size=15),title_font=dict(size=18),automargin=True,
+                     tickangle=-40 if rotate else 0)
+    fig.update_yaxes(showline=True,linecolor='#8996a3',linewidth=1,
+                     tickfont=dict(size=15),title_font=dict(size=18),automargin=True,
+                     gridcolor='#e4e9ee')
+    for t in traces:
+        if t.type=='bar':
+            t.update(textfont=dict(size=16),insidetextanchor='middle')
+        elif t.type=='scatter':
+            if 'lines' in (t.mode or ''): t.update(line=dict(width=3),marker=dict(size=9))
+            if 'text' in (t.mode or ''): t.update(textfont=dict(size=15),marker=dict(size=12),cliponaxis=False)
+        elif t.type=='box':
+            t.update(line=dict(width=2),marker=dict(size=8,opacity=.7))
+    return fig
+
 def main():
     import streamlit as st
     import plotly.graph_objects as go
     import plotly.express as px
     st.set_page_config(page_title='43CP PVF 試塗分析',layout='wide',initial_sidebar_state='expanded')
+    st.markdown("<style>[data-testid='stMainBlockContainer'], .main .block-container {max-width: 100%; padding-left: 2rem; padding-right: 2rem;}</style>", unsafe_allow_html=True)
     st.title('43CP PVF 試塗效率與塗料品質改善成效分析系統')
     st.caption('資料上傳 → 事件確認 → 趨勢 → 改善成效 → 塗料代碼 → 異常分析')
     pages=['Task 1｜資料擷取與整理','Task 2｜試塗現況與趨勢分析','Task 3｜改善前後成效分析','Task 4｜塗料代碼別分析','Task 5｜異常原因分析','分析結果輸出']
@@ -406,7 +449,7 @@ def main():
             if saved:
                 st.session_state['edited']=normalize_edits(edited); st.session_state['editor_version']+=1; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None); st.rerun()
             ed=normalize_edits(st.session_state['edited']);
-            cov=metrics(ed); st.dataframe(pd.DataFrame([{'資料項目':'試塗次數','有效N':cov['次數有效N']},{'資料項目':'首次結果','有效N':cov['首次結果有效N']},{'資料項目':'重複試塗','有效N':cov['重複試塗有效N']},{'資料項目':'停機時間','有效N':cov['停機時間有效N']}]).assign(總案件=len(ed)),hide_index=True)
+            cov=metrics(ed); st.dataframe(pd.DataFrame([{'資料項目':'試塗次數','有效件數':cov['試塗次數確認件數']},{'資料項目':'首次結果','有效件數':cov['首次結果確認件數']},{'資料項目':'重複試塗','有效件數':cov['重複試塗確認件數']},{'資料項目':'停機時間','有效件數':cov['有效停機紀錄件數']}]).assign(總案件=len(ed)),hide_index=True)
             tabs=st.tabs(['來源紀錄','逐次紀錄（擷取證據）','其他候選','重複稽核'])
             for tab,table in zip(tabs,[links,details,candidates,pd.DataFrame([audit])]):
                 with tab: st.dataframe(table,use_container_width=True,hide_index=True)
@@ -436,7 +479,7 @@ def main():
         with st.expander('各Task分析設定',expanded=False):
             period=st.radio('Task 2｜時間單位',['月','季','年'],horizontal=True,key='trend_unit')
             field=st.radio('Task 4｜分析塗層',['面漆代碼','底漆代碼'],horizontal=True,key='paint_field')
-            min_n=st.number_input('Task 4｜圖表每階段最少有效樣本N',min_value=1,value=3,step=1,key='paint_min_n')
+            min_n=st.number_input('Task 4｜圖表每階段最少有效樣本數',min_value=1,value=3,step=1,key='paint_min_n')
             windows_valid=all(len(w)==2 and w[0]<=w[1] for w in windows) and all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1))
             focus=st.selectbox('Task 5｜異常分析階段',['整體期間']+([p for p in phases] if windows_valid and ready else []),key='reason_focus')
     d=ed.copy()
@@ -460,9 +503,12 @@ def main():
         if df.empty: st.info('無符合條件的資料。'); return
         st.dataframe(df.round(2),use_container_width=True,hide_index=True)
     def show_fig(name,fig):
-        figures[name]=fig; fig.update_layout(title=name,template='plotly_white',colorway=COLORS,margin=dict(l=35,r=25,t=65,b=40),legend=dict(orientation='h',y=-.25),height=390); fig.update_xaxes(showline=True,linecolor='#a1a1a1'); fig.update_yaxes(showline=True,linecolor='#a1a1a1')
+        figures[name]=style_chart(name,fig)
         if not render: return
-        st.plotly_chart(fig,use_container_width=True,config={'toImageButtonOptions':{'format':'png','filename':name,'scale':3},'displaylogo':False}); st.download_button('下載互動圖表 HTML',fig.to_html(include_plotlyjs=True),file_name=name+'.html',key='html_'+name)
+        st.plotly_chart(fig,use_container_width=True,config={
+            'toImageButtonOptions':{'format':'png','filename':name,'width':1600,'height':950,'scale':2},
+            'displaylogo':False,'responsive':True})
+        st.download_button('下載互動圖表 HTML',fig.to_html(include_plotlyjs=True),file_name=name+'.html',key='html_'+name)
     def bar(df,x,ys,stack=False):
         fig=go.Figure();
         for y in ys: fig.add_bar(x=df[x],y=df[y],name=y,text=df[y].map(fmt),textposition='auto')
@@ -514,7 +560,7 @@ def main():
             if render and not sv.empty: st.caption('依相同一般訂單/各PASS計算；無前後有效樣本或PASS待確認者不估算。非純試塗時間，不等同實際成本節省。')
             if render:
                 with st.expander('統計檢驗說明（選用）'):
-                    st.write('同一訂單的多PASS並非獨立樣本；預設不執行獨立樣本p-value檢定。先檢查有效N、製程及色號組成，再評估適合的群集/配對檢定。')
+                    st.write('同一訂單的多PASS並非獨立樣本；預設不執行獨立樣本p-value檢定。先檢查有效件數、製程及色號組成，再評估適合的群集/配對檢定。')
     def task4():
         if render: st.header('Task 4｜塗料代碼別分析')
         if render: st.caption(f'未識別/多代碼案件：{int((d[field].fillna("").eq("")|d[field].fillna("").str.contains(" / ",regex=False)).sum())}。不從背漆或膜厚推定底漆代碼。')
@@ -522,7 +568,7 @@ def main():
             for typ,g in compare_d.groupby('訂單類型'):
                 pc=paint_comparison(g,field,phases); show_table(typ+' 塗料改善比較',pc)
                 if not pc.empty:
-                    mask=pc[['改善前首次有效N','改善後首次有效N','改善前停機有效N','改善後停機有效N']].min(axis=1)>=min_n; p=pc[mask].dropna(subset=['首次合格率變化 (pp)','平均停機改善率 (%)']);
+                    mask=pc[['改善前首次結果確認件數','改善後首次結果確認件數','改善前有效停機紀錄件數','改善後有效停機紀錄件數']].min(axis=1)>=min_n; p=pc[mask].dropna(subset=['首次合格率變化 (pp)','平均停機改善率 (%)']);
                     if not p.empty:
                         f=go.Figure(go.Scatter(x=p['首次合格率變化 (pp)'],y=p['平均停機改善率 (%)'],text=p[field],mode='markers+text',textposition='top center',marker=dict(size=10))); f.add_hline(y=0,line_dash='dash'); f.add_vline(x=0,line_dash='dash'); f.update_xaxes(title='首次合格率變化 (pp)'); f.update_yaxes(title='平均停機改善率 (%)'); show_fig(typ+' 塗料改善成效分布',f)
         else:
