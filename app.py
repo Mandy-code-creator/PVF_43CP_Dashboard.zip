@@ -334,14 +334,26 @@ def word_bytes(tables,figures,settings):
                 for j,t in enumerate(traces):
                     xx=np.array([loc[str(x)] for x in t.x]); yy=np.array([float(y) if y is not None else np.nan for y in t.y]);
                     if t.type=='bar':
-                        w=.7/max(1,len(traces)); ax.bar(xx if stacked else xx+(j-(len(traces)-1)/2)*w,yy,width=.7 if stacked else w,bottom=bottom[xx] if stacked else None,label=t.name,color=COLORS[j%len(COLORS)]); 
+                        w=.7/max(1,len(traces)); ax.bar(xx if stacked else xx+(j-(len(traces)-1)/2)*w,yy,width=.7 if stacked else w,bottom=bottom[xx] if stacked else None,label=t.name,color=getattr(t.marker,'color',None) or COLORS[j%len(COLORS)]); 
                         if stacked: bottom[xx]+=np.nan_to_num(yy)
                     else:
                         target=ax
                         if getattr(t,'yaxis',None)=='y2':
                             target=ax.twinx(); target.set_ylim(0,105); target.set_ylabel('%')
-                        target.plot(xx,yy,marker='o',label=t.name,color=COLORS[j%len(COLORS)])
-                ax.set_xticks(range(len(labels))); ax.set_xticklabels(labels,rotation=35,ha='right',fontsize=8)
+                        target.plot(xx,yy,marker='D' if getattr(t,'mode',None)=='markers' else 'o',linestyle='None' if getattr(t,'mode',None)=='markers' else ('--' if getattr(t.line,'dash',None)=='dash' else '-'),label=t.name,color=getattr(t.marker,'color',None) or COLORS[j%len(COLORS)])
+                if getattr(fig.layout.xaxis,'type',None)=='date':
+                    tickvals=fig.layout.xaxis.tickvals; ticktext=fig.layout.xaxis.ticktext
+                    selected=[(loc[str(v)],lab) for v,lab in zip(tickvals,ticktext) if str(v) in loc]
+                    if selected: ax.set_xticks([v for v,_ in selected]); ax.set_xticklabels([lab for _,lab in selected],rotation=35,ha='right',fontsize=8)
+                    else: ax.set_xticks(range(len(labels))); ax.set_xticklabels([str(v)[:10] for v in labels],rotation=35,ha='right',fontsize=8)
+                    times=np.array([pd.Timestamp(v).value for v in labels],dtype=float)
+                    if len(times)>1:
+                        for shape in fig.layout.shapes or []:
+                            if shape.type=='rect':
+                                x0,x1=np.interp([pd.Timestamp(shape.x0).value,pd.Timestamp(shape.x1).value],times,np.arange(len(times)),left=-.5,right=len(times)-.5)
+                                ax.axvspan(x0,x1,color=shape.fillcolor,alpha=.07)
+                    if fig.layout.yaxis.range: ax.set_ylim(*fig.layout.yaxis.range)
+                else: ax.set_xticks(range(len(labels))); ax.set_xticklabels(labels,rotation=35,ha='right',fontsize=8)
             ax.set_title(name); ax.grid(axis='y',alpha=.2); 
             if len(traces)>1 and typ!='box': ax.legend(fontsize=7)
             f.tight_layout(); b=io.BytesIO(); f.savefig(b,format='png',dpi=180,bbox_inches='tight'); plt.close(f); b.seek(0); doc.add_heading(name,2); doc.add_picture(b,width=Inches(6.3))
@@ -397,6 +409,48 @@ def style_chart(name, fig):
         elif t.type=='box':
             t.update(line=dict(width=2),marker=dict(size=8,opacity=.7))
     return fig
+
+def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
+    """Three unique time-series views; empty periods stay missing, never zero rates."""
+    import plotly.graph_objects as go
+    freq={'月':'M','季':'Q','年':'Y'}[period]
+    periods=pd.period_range(overall[0],overall[1],freq=freq)
+    labels=[str(p) for p in periods]
+    starts=[p.start_time for p in periods]
+    ends=[(p+1).start_time for p in periods]
+    x=[a+(b-a)/2 for a,b in zip(starts,ends)]
+    work=d.assign(期間=d[DATE].dt.to_period(freq).astype(str))
+    monthly=grouped(work,['期間','訂單類型'])
+    if monthly.empty: return monthly,{}
+    def series(typ):
+        return monthly[monthly['訂單類型'].eq(typ)].set_index('期間').reindex(labels)
+    if chart_type not in set(monthly['訂單類型']): chart_type=monthly['訂單類型'].iloc[0]
+    g=series(chart_type); f1=go.Figure(); f2=go.Figure(); f3=go.Figure()
+    palette=['#318b72','#6395c6','#e3ab52','#cf6a60']
+    for name,color in zip(['1次','2次','3次','≥4次'],palette):
+        y=g[name+'比例 (%)']; counts=g[name+'案件數']; n=g['試塗次數確認件數']
+        f1.add_bar(x=x,y=y,name=name,marker_color=color,text=[f'{v:.1f}%' if pd.notna(v) and v>=8 else '' for v in y],textposition='inside',customdata=np.column_stack([counts,n]),hovertemplate='%{y:.2f}%<br>案件數：%{customdata[0]:.0f}<br>試塗次數確認件數：%{customdata[1]:.0f}<extra>%{fullData.name}</extra>')
+    f1.update_layout(barmode='stack'); f1.update_yaxes(range=[0,100],ticksuffix='%',title='試塗次數比例')
+    for typ,color in [(NORMAL,'#347cbd'),(MULTI,'#d6923d')]:
+        if typ not in set(monthly['訂單類型']): continue
+        a=series(typ); y=a[RATES[0]]; n=a['首次結果確認件數']
+        f2.add_scatter(x=x,y=y,name=typ,mode='lines+markers',connectgaps=False,line=dict(color=color),customdata=n,hovertemplate='%{y:.2f}%<br>首次結果確認件數：%{customdata:.0f}<extra>%{fullData.name}</extra>')
+    f2.update_yaxes(range=[0,100],ticksuffix='%',title='首次試塗合格率')
+    for col,color,mode,dash,symbol in zip(TIME,['#347cbd','#31917b','#c66b4d'],['lines+markers','lines+markers','markers'],['solid','dash','solid'],['circle','circle','diamond']):
+        f3.add_scatter(x=x,y=g[col],name=col,mode=mode,connectgaps=False,line=dict(color=color,dash=dash),marker=dict(color=color,symbol=symbol,size=11),customdata=g['有效停機紀錄件數'],hovertemplate='%{y:.2f} min<br>有效停機紀錄件數：%{customdata:.0f}<extra>%{fullData.name}</extra>')
+    f3.update_yaxes(title='停機時間 (min)',rangemode='tozero')
+    for f in [f1,f2,f3]:
+        # Date axes preserve empty periods and mark actual phase boundaries.
+        step=max(1,int(np.ceil(len(x)/18)))
+        f.update_xaxes(type='date',tickmode='array',tickvals=x[::step],ticktext=labels[::step],range=[starts[0],ends[-1]],title='統計期間',tickangle=-35 if len(x)>12 else 0)
+        for i,(phase,w) in enumerate(zip(phases,windows)):
+            start=max(pd.Timestamp(w[0]),pd.Timestamp(overall[0])); end=min(pd.Timestamp(w[1])+pd.Timedelta(days=1),pd.Timestamp(overall[1])+pd.Timedelta(days=1))
+            if start>=end: continue
+            f.add_vrect(x0=start,x1=end,fillcolor=COLORS[i%len(COLORS)],opacity=.07,line_width=0,layer='below')
+            f.add_shape(type='line',x0=start,x1=start,y0=0,y1=1,xref='x',yref='paper',line=dict(color=COLORS[i%len(COLORS)],dash='dot',width=1.5))
+            f.add_annotation(x=start+(end-start)/2,y=1,xref='x',yref='paper',text=phase,showarrow=False,yanchor='top',font=dict(size=12,color=COLORS[i%len(COLORS)]))
+    return monthly,{chart_type+' 試塗次數分布趨勢':f1,'首次試塗合格率趨勢':f2,chart_type+' 試塗停機時間趨勢':f3}
+
 
 def main():
     import streamlit as st
@@ -477,7 +531,8 @@ def main():
             start=min(bounds[i],hi); end=max(start,min(bounds[i+1]-dt.timedelta(days=1),hi)); windows.append(st.date_input(p+'期間',(start,end),min_value=lo,max_value=hi,key=f'period_{key}_{mode}_{i}',on_change=lambda k='confirmed_'+key+'_'+mode: st.session_state.update({k:False})))
         ready=st.checkbox('已確認上述改善期間（預設僅為示範分段）',False,key='confirmed_'+key+'_'+mode)
         with st.expander('各Task分析設定',expanded=False):
-            period=st.radio('Task 2｜時間單位',['月','季','年'],horizontal=True,key='trend_unit')
+            period=st.radio('Task 2｜時間單位',['月','季','年'],index=1,horizontal=True,key='trend_unit')
+            chart_type=st.radio('圖表顯示訂單類型（全部訂單時）',[NORMAL,MULTI],horizontal=True,key='chart_order_type') if order_type=='全部訂單' else order_type
             field=st.radio('Task 4｜分析塗層',['面漆代碼','底漆代碼'],horizontal=True,key='paint_field')
             min_n=st.number_input('Task 4｜圖表每階段最少有效樣本數',min_value=1,value=3,step=1,key='paint_min_n')
             windows_valid=all(len(w)==2 and w[0]<=w[1] for w in windows) and all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1))
@@ -496,6 +551,8 @@ def main():
     if valid and ready:
         for p,w in zip(phases,windows): d.loc[d[DATE].between(pd.Timestamp(w[0]),pd.Timestamp(w[1])),'改善階段']=p
     compare_d=d[d['改善階段'].isin(phases)].copy(); figures={}; tables={'試塗案件':d,'試塗明細':details[details['事件編號'].isin(d['事件編號'])],'來源紀錄':links[links['事件編號'].isin(d['事件編號'])],'資料稽核':pd.DataFrame([audit]),'其他候選':candidates}
+    available_types=set(d['訂單類型'])
+    if chart_type not in available_types and available_types: chart_type=sorted(available_types)[0]
     render=True
     def show_table(name,df):
         tables[name]=df
@@ -524,17 +581,27 @@ def main():
         if render:
             cols=st.columns(4)
             for i,k in enumerate(KPI): cols[i%4].metric(k,fmt(m[k])+('%' if k in RATES and pd.notna(m[k]) else ''))
-        show_table('指標有效樣本',pd.DataFrame([m]))
-        if not d.empty:
-            freq={'月':'M','季':'Q','年':'Y'}[period]; work=d.assign(期間=d[DATE].dt.to_period(freq).astype(str)); monthly=grouped(work,['期間','訂單類型']); show_table('期間統計Matrix',monthly)
-            if not monthly.empty:
-                p=monthly.pivot(index='期間',columns='訂單類型',values='試塗案件數').reset_index(); show_fig('試塗案件數趨勢',bar(p,'期間',[x for x in p.columns if x!='期間']))
-                # Use separate facets by order type so mixed PASS distributions do not hide shifts.
-                for typ,g in monthly.groupby('訂單類型'):
-                    f=bar(g,'期間',[x+'比例 (%)' for x in ['1次','2次','3次','≥4次']],True); f.update_yaxes(range=[0,100]); show_fig(typ+' 試塗次數分布趨勢',f)
-                p=monthly.pivot(index='期間',columns='訂單類型',values=RATES[0]).reset_index(); f=trends(p,'期間',[x for x in p.columns if x!='期間']); f.update_yaxes(range=[0,100]); show_fig('首次試塗合格率趨勢',f)
-                for typ,g in monthly.groupby('訂單類型'): show_fig(typ+' 停機時間趨勢',trends(g,'期間',TIME))
-            if render and valid and ready: st.caption('改善期間：'+'；'.join(f'{p}: {w[0]} ~ {w[1]}' for p,w in zip(phases,windows)))
+        coverage=['試塗案件數','試塗次數確認件數','首次結果確認件數','重複試塗確認件數','有效停機紀錄件數','待確認案件數','特採待核對案件數']
+        if render:
+            with st.expander('資料確認件數與統計分母'):
+                show_table('指標有效樣本',pd.DataFrame([{k:m[k] for k in coverage}]))
+        else: show_table('指標有效樣本',pd.DataFrame([{k:m[k] for k in coverage}]))
+        if d.empty:
+            if render: st.info('無符合條件的資料。')
+            return
+        monthly,chartset=trend_figures(d,overall,period,chart_type,phases if valid and ready else (),windows if valid and ready else ())
+        if render:
+            st.caption('次數分布及停機趨勢：'+chart_type+'；首次合格率：依全域訂單條件顯示。可在左側各Task分析設定切換圖表訂單類型。')
+            if valid and ready: st.caption('陰影及虛線為已確認改善期間；跨改善日的月/季/年仍以整個統計期間彙總，精確比較請見Task 3。')
+        for name,fig in chartset.items(): show_fig(name,fig)
+        maincols=['期間','訂單類型',*KPI]
+        if render:
+            tables['期間統計Matrix']=monthly
+            st.subheader('期間統計彙整表')
+            st.dataframe(monthly[maincols].round(2),use_container_width=True,hide_index=True)
+            with st.expander('各期間試塗次數及確認件數明細'):
+                st.dataframe(monthly.round(2),use_container_width=True,hide_index=True)
+        else: show_table('期間統計Matrix',monthly)
     def task3():
         if render: st.header('Task 3｜改善前後成效分析')
         if not valid:
@@ -547,7 +614,8 @@ def main():
             if render: st.caption('以生產日期分組；差異欄：比例為pp，時間為百分比（後−前）。不可由日期比較直接推論塗料因果。')
             comparison=compare(compare_d,phases,'訂單類型'); show_table('改善前後比較',comparison)
             if (compare_d['訂單類型']==MULTI).any(): show_table('多PASS工序比較',compare(compare_d[compare_d['訂單類型'].eq(MULTI)],phases,'PASS類別'))
-            for typ,g in compare_d.groupby('訂單類型'):
+            if render: st.caption('圖表顯示：'+chart_type+'；統計表保留所有已篩選訂單類型。')
+            for typ,g in compare_d[compare_d['訂單類型'].eq(chart_type)].groupby('訂單類型'):
                 gg=grouped(g,['改善階段']).set_index('改善階段').reindex(phases).reset_index(); f=go.Figure()
                 for p in phases:
                     row=gg.loc[gg['改善階段']==p].iloc[0]; f.add_bar(name=p,x=['1次','2次','3次','≥4次'],y=[row[x+'比例 (%)'] for x in ['1次','2次','3次','≥4次']])
@@ -567,7 +635,7 @@ def main():
         if ready and valid and not compare_d.empty:
             for typ,g in compare_d.groupby('訂單類型'):
                 pc=paint_comparison(g,field,phases); show_table(typ+' 塗料改善比較',pc)
-                if not pc.empty:
+                if typ==chart_type and not pc.empty:
                     mask=pc[['改善前首次結果確認件數','改善後首次結果確認件數','改善前有效停機紀錄件數','改善後有效停機紀錄件數']].min(axis=1)>=min_n; p=pc[mask].dropna(subset=['首次合格率變化 (pp)','平均停機改善率 (%)']);
                     if not p.empty:
                         f=go.Figure(go.Scatter(x=p['首次合格率變化 (pp)'],y=p['平均停機改善率 (%)'],text=p[field],mode='markers+text',textposition='top center',marker=dict(size=10))); f.add_hline(y=0,line_dash='dash'); f.add_vline(x=0,line_dash='dash'); f.update_xaxes(title='首次合格率變化 (pp)'); f.update_yaxes(title='平均停機改善率 (%)'); show_fig(typ+' 塗料改善成效分布',f)
@@ -577,12 +645,15 @@ def main():
         if render: st.header('Task 5｜異常原因分析')
         if render: st.caption('異常標籤為備註關鍵字候選，非已證實根因。每事件每類最多計一次，可多選；比例不須合計100%。')
         g=d if focus=='整體期間' else compare_d[compare_d['改善階段'].eq(focus)]
-        repeat=g[g['重複試塗'].eq('是')|g['首次試塗結果'].eq('NG')]; count=pd.DataFrame([{'異常類別':r,'案件數':int(repeat['異常標籤'].fillna('').str.split(' / ').map(lambda x:r in x).sum())} for r in REASONS]); count.loc[len(count)]={'異常類別':UNKNOWN,'案件數':int(repeat['異常標籤'].fillna('').eq('').sum())}; count=count.sort_values('案件數',ascending=False); total=count['案件數'].sum(); count['累積比例 (%)']=count['案件數'].cumsum()/total*100 if total else np.nan; show_table('重複試塗及首試NG異常標籤',count)
+        if render: st.caption('Pareto及比較圖顯示：'+chart_type+'；TOP10保留全域篩選範圍。')
+        chart_g=g[g['訂單類型'].eq(chart_type)]
+        repeat=chart_g[chart_g['重複試塗'].eq('是')|chart_g['首次試塗結果'].eq('NG')]; count=pd.DataFrame([{'異常類別':r,'案件數':int(repeat['異常標籤'].fillna('').str.split(' / ').map(lambda x:r in x).sum())} for r in REASONS]); count.loc[len(count)]={'異常類別':UNKNOWN,'案件數':int(repeat['異常標籤'].fillna('').eq('').sum())}; count=count.sort_values('案件數',ascending=False); total=count['案件數'].sum(); count['累積比例 (%)']=count['案件數'].cumsum()/total*100 if total else np.nan; show_table(chart_type+' 重複試塗及首試NG異常標籤',count)
         if total:
-            f=go.Figure(go.Bar(x=count['異常類別'],y=count['案件數'],name='標籤事件數')); f.add_scatter(x=count['異常類別'],y=count['累積比例 (%)'],name='累積比例',yaxis='y2',mode='lines+markers'); f.update_layout(yaxis2=dict(overlaying='y',side='right',range=[0,105],ticksuffix='%')); show_fig('異常標籤 Pareto',f)
+            f=go.Figure(go.Bar(x=count['異常類別'],y=count['案件數'],name='標籤事件數')); f.add_scatter(x=count['異常類別'],y=count['累積比例 (%)'],name='累積比例',yaxis='y2',mode='lines+markers'); f.update_layout(yaxis2=dict(overlaying='y',side='right',range=[0,105],ticksuffix='%')); show_fig(chart_type+' 異常標籤 Pareto',f)
         if ready and valid and not compare_d.empty:
             for typ,g2 in compare_d.groupby('訂單類型'):
-                rt=reason_table(g2,phases); show_table(typ+' 異常發生率比較',rt); piv=rt.pivot(index='異常類別',columns='改善階段',values='異常發生率 (%)').reset_index(); show_fig(typ+' 改善前後異常發生率',bar(piv,'異常類別',[p for p in phases if p in piv]))
+                rt=reason_table(g2,phases); show_table(typ+' 異常發生率比較',rt); piv=rt.pivot(index='異常類別',columns='改善階段',values='異常發生率 (%)').reset_index()
+                if typ==chart_type: show_fig(typ+' 改善前後異常發生率',bar(piv,'異常類別',[p for p in phases if p in piv]))
         show_table('停機時間最長TOP10',g.nlargest(10,MIN)[[DATE,'訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','試塗次數',MIN,'異常標籤','確認事項',REMARK]])
     tasks={pages[1]:task2,pages[2]:task3,pages[3]:task4,pages[4]:task5}
     if page in tasks:
@@ -590,7 +661,7 @@ def main():
     if page!=pages[5]:
         return
     st.header('分析結果輸出')
-    settings=f'43CP；整體期間 {overall}；訂單類型 {order_type}；改善期間確認 {ready and valid}；'+('；'.join(f'{p}: {w}' for p,w in zip(phases,windows)) if ready and valid else '未確認改善日期')
+    settings=f'43CP；整體期間 {overall}；訂單類型 {order_type}；圖表訂單類型 {chart_type}；改善期間確認 {ready and valid}；'+('；'.join(f'{p}: {w}' for p,w in zip(phases,windows)) if ready and valid else '未確認改善日期')
     st.caption('Excel包含各Task完整統計表；Word包含主要表格及圖表，過長表格截取前35筆。圖表PNG可按各圖右上角相機圖示下載。')
     # Cache report per current filtered data/settings to avoid stale downloads.
     signature=hashlib.sha256((key+settings+d.to_json(date_format='iso',force_ascii=False)+str(field)+str(min_n)+str(focus)+str(period)+str(pass_sel)+str(only)+str(primer)+str(top)+str(orderq)).encode()).hexdigest()
