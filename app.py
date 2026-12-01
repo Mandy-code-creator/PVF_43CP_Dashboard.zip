@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V18.1'
+APP_VERSION='V20.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -735,15 +735,57 @@ def fault_summary(rt,phases):
     return pd.DataFrame(rows)
 
 
+FOCUS_LAYERS = ('面漆','底漆')
+
+
+def task5_summary(events, faults, assess, phases=()):
+    """One management table: event counts, comparable layer-specific phase rates."""
+    ids=set(events['事件編號'])
+    f=faults[faults['事件編號'].isin(ids)&faults['異常塗層'].isin(FOCUS_LAYERS)].copy()
+    cols=['異常塗層','異常項目','異常案件數']+list(phases or ['整體期間'])+(['整體變化 (pp)'] if len(phases)>1 else [])
+    rt=fault_comparison(events,f,assess,phases) if phases else fault_comparison(events.assign(改善階段='整體期間'),f,assess,['整體期間'])
+    out=[]
+    for (layer,cat),g in rt.groupby(['異常塗層','異常內容'],sort=False):
+        row={'異常塗層':layer,'異常項目':cat,'異常案件數':int(f.loc[f['異常塗層'].eq(layer)&f['異常內容'].eq(cat),'事件編號'].nunique())}
+        rates=[]
+        for phase in phases or ['整體期間']:
+            r=g[g['改善階段'].eq(phase)].iloc[0]; v=r['異常發生率 (%)']; rates.append(v)
+            row[phase]=f'{fmt(v)}% ({int(r["異常案件數"])}/{int(r["可判定案件數"])})' if pd.notna(v) else '—'
+        if len(phases)>1: row['整體變化 (pp)']=round(rates[-1]-rates[0],2) if pd.notna(rates[-1]) and pd.notna(rates[0]) else np.nan
+        out.append(row)
+    table=pd.DataFrame(out,columns=cols)
+    if not table.empty:
+        table=table.assign(_layer=table['異常塗層'].map({'面漆':0,'底漆':1})).sort_values(['_layer','異常案件數','異常項目'],ascending=[True,False,True]).drop(columns='_layer').reset_index(drop=True)
+    return table,rt
+
+
+def fault_pareto_fig(faults):
+    """Known ordinal occurrences only. Both bars and cumulative line share 0–100% axis."""
+    import plotly.graph_objects as go
+    known=faults[faults['試塗序次'].notna()&faults['異常塗層'].isin(FOCUS_LAYERS)]
+    p=known.groupby(['異常塗層','異常內容']).size().rename('發生次數').reset_index().sort_values(['發生次數','異常塗層','異常內容'],ascending=[False,True,True])
+    f=go.Figure(); total=int(p['發生次數'].sum())
+    if total:
+        labels=(p['異常塗層']+'－'+p['異常內容']).tolist(); shares=p['發生次數']/total*100; cumulative=(p['發生次數'].cumsum()/total*100).clip(0,100); cumulative.iloc[-1]=100.0
+        f.add_bar(x=labels,y=shares,name='異常占比',marker_color=p['異常塗層'].map({'面漆':'#397fbe','底漆':'#318b72'}).tolist(),text=[f'{fmt(v)}%<br>({int(n)}次)' for v,n in zip(shares,p['發生次數'])],textposition=['inside' if v>=15 else 'outside' for v in shares],textangle=0,cliponaxis=False,customdata=p['發生次數'].tolist(),hovertemplate='%{x}<br>異常占比：%{y:.2f}%<br>發生次數：%{customdata}次<extra></extra>')
+        f.add_scatter(x=labels,y=cumulative,name='累積比例',mode='lines+markers+text',line=dict(color='#d89038'),marker=dict(color='#d89038'),text=[f'{fmt(v)}%' for v in cumulative],textposition=['bottom center' if v>=90 else 'top center' for v in cumulative],cliponaxis=False,hovertemplate='累積比例：%{y:.2f}%<extra></extra>')
+        f.update_xaxes(type='category',categoryorder='array',categoryarray=labels)
+    else: f.add_annotation(text='無可辨識試塗次序的面漆／底漆異常',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
+    f.update_yaxes(range=[0,100],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='異常占比／累積比例 (%)')
+    f.update_layout(meta={'pareto_percent':True})
+    return f
+
+
 def fault_compare_fig(rt,layer,phases):
     import plotly.graph_objects as go
-    f=go.Figure(); q=rt[rt['異常塗層'].eq(layer)].copy()
-    cats=q.groupby('異常內容')['異常案件數'].sum().sort_values(ascending=False).index.tolist()
+    f=go.Figure(); q=rt[rt['異常塗層'].isin(FOCUS_LAYERS) if layer is None else rt['異常塗層'].eq(layer)].copy()
+    q['項目']=q['異常塗層']+'－'+q['異常內容'] if layer is None else q['異常內容']
+    order=q.groupby(['異常塗層','項目'])['異常案件數'].sum().reset_index(); order['_layer']=order['異常塗層'].map({'面漆':0,'底漆':1}).fillna(2); cats=order.sort_values(['_layer','異常案件數','項目'],ascending=[True,False,True])['項目'].tolist()
     for p,color in zip(phases,['#ce7265','#318b72'] if len(phases)==2 else ['#ce7265','#dfa84e','#318b72']):
-        g=q[q['改善階段'].eq(p)].set_index('異常內容').reindex(cats); y=g['異常發生率 (%)']
-        text=[f'{fmt(v)}% ({int(k)}/{int(n)})' if pd.notna(v) else '—' for v,k,n in zip(y,g['異常案件數'],g['可判定案件數'])]
-        f.add_bar(y=cats,x=y,name=p,orientation='h',marker_color=color,text=[t if pd.notna(v) else '' for t,v in zip(text,y)],textposition='outside',cliponaxis=False,customdata=np.column_stack([g['異常案件數'],g['可判定案件數'],g['全部案件數']]),hovertemplate='%{y}<br>%{x:.2f}%<br>異常/可判定：%{customdata[0]:.0f}/%{customdata[1]:.0f}<br>全部案件：%{customdata[2]:.0f}<extra>%{fullData.name}</extra>')
-    f.update_layout(barmode='group',bargap=.28,bargroupgap=.08); f.update_yaxes(categoryorder='array',categoryarray=cats[::-1],title='異常項目'); f.update_xaxes(range=[0,125],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='異常發生率');
+        g=q[q['改善階段'].eq(p)].set_index('項目').reindex(cats); y=g['異常發生率 (%)']
+        text=[f'{fmt(v)}% ({int(k)}/{int(n)})' if pd.notna(v) else '' for v,k,n in zip(y,g['異常案件數'],g['可判定案件數'])]
+        f.add_bar(y=cats,x=y,name=p,orientation='h',marker_color=color,text=text,textposition=['inside' if pd.notna(v) and v>=72 else 'outside' for v in y],cliponaxis=False,customdata=np.column_stack([g['異常案件數'],g['可判定案件數'],g['全部案件數']]),hovertemplate='%{y}<br>%{x:.2f}%<br>異常/可判定：%{customdata[0]:.0f}/%{customdata[1]:.0f}<br>全部案件：%{customdata[2]:.0f}<extra>%{fullData.name}</extra>')
+    f.update_layout(barmode='group',bargap=.28,bargroupgap=.08); f.update_yaxes(categoryorder='array',categoryarray=cats[::-1],title='異常項目'); f.update_xaxes(range=[0,100],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='異常發生率');
     if not cats: f.add_annotation(text='無可比較異常紀錄',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
     return f
 
@@ -775,7 +817,7 @@ def word_bytes(tables,figures,settings):
     doc=Document(); style=doc.styles['Normal']; style.font.name='Arial'; style.font.size=Pt(9); style._element.get_or_add_rPr().rFonts.set(qn('w:eastAsia'),'Microsoft JhengHei')
     doc.add_heading('43CP PVF 試塗效率與塗料品質改善成效分析',0); doc.add_paragraph(settings); doc.add_paragraph('以試塗事件為統計單位；多PASS與試塗次數分開。次數分布僅以已確認或合理推定次數之案件為分母；次數未確認另表、另圖，不影響其他有效指標；首次合格率與重複試塗率各用確認件數。最終合格率使用已確認OK、NG、特採；退料率使用已確認退料（含推定）或可投產案件，單純NG而未明退料者不納入。符合單次或再試次數合理推定條件者自動納入統計，保留推定依據；其餘未確認資料須核對。停機為紀錄時間，非純試塗時間。次數趨勢圖僅顯示有相應案件的期間，省略空白期間；柱高為案件數。日期比較不代表因果。異常分析涵蓋所有試塗次序；Pareto僅計可辨識次序之異常，同事件同次序同層同類去重；改善比較以該層可判定案件為分母，未知不等於無異常。')
     for name,d in tables.items():
-        if name in ['試塗異常明細表','試塗案件','試塗次數已確認案件','試塗次數待確認案件','次數待確認明細','試塗案件完整稽核','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
+        if name.endswith('異常發生率稽核') or name=='停機時間最長TOP10' or name in ['試塗異常明細表','試塗案件','試塗次數已確認案件','試塗次數待確認案件','次數待確認明細','試塗案件完整稽核','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
         doc.add_heading(name,1)
         if len(d.columns)>10:
             # Wide tables are transposed in chunks, or split into readable column blocks.
@@ -786,7 +828,15 @@ def word_bytes(tables,figures,settings):
     for name,fig in figures.items():
         try:
             f,ax=plt.subplots(figsize=(8,3.8)); traces=list(fig.data); typ=traces[0].type if traces else ''
-            if typ=='box':
+            if (fig.layout.meta or {}).get('pareto_percent') and traces:
+                bar,line=traces; xx=np.arange(len(bar.x)); yy=np.asarray(bar.y,dtype=float)
+                ax.bar(xx,yy,color=list(bar.marker.color),width=.62,label=bar.name)
+                ax.plot(xx,np.asarray(line.y,dtype=float),marker='o',color='#d89038',label=line.name)
+                for i,(v,txt) in enumerate(zip(yy,bar.text)):
+                    ax.annotate(str(txt).replace('<br>','\n'),(i,v/2 if v>=15 else v),xytext=(0,0 if v>=15 else 3),textcoords='offset points',ha='center',va='center' if v>=15 else 'bottom',fontsize=7,color='white' if v>=15 else '#203344')
+                for i,v in enumerate(line.y): ax.annotate(f'{fmt(v)}%',(i,v),xytext=(0,-5 if v>=90 else 5),textcoords='offset points',ha='center',va='top' if v>=90 else 'bottom',fontsize=7,color='#b87525')
+                ax.set_xticks(xx,list(bar.x),rotation=35,ha='right',fontsize=8); ax.set_ylim(0,100); ax.set_yticks(np.arange(0,101,20),[f'{v}%' for v in range(0,101,20)]); ax.set_ylabel('異常占比／累積比例 (%)')
+            elif typ=='box':
                 arrays=[np.asarray(t.y,dtype=float) for t in traces if len(t.y)]; labels=[t.name for t in traces if len(t.y)]; ax.boxplot(arrays,labels=labels,showmeans=True,showfliers=True)
             elif typ=='bar' and getattr(traces[0],'orientation',None)=='h':
                 labels=list(traces[0].y); f.set_size_inches(8,max(3.4,len(labels)*.85+1.5)); yy=np.arange(len(labels)); w=.72/max(1,len(traces))
@@ -794,8 +844,8 @@ def word_bytes(tables,figures,settings):
                     xx=np.asarray(t.x,dtype=float); pos=yy+(j-(len(traces)-1)/2)*w
                     ax.barh(pos,xx,height=w*.9,label=t.name,color=t.marker.color)
                     for x,y,txt in zip(xx,pos,t.text):
-                        if np.isfinite(x): ax.annotate(str(txt),(x,y),xytext=(4,0),textcoords='offset points',va='center',fontsize=7)
-                ax.set_yticks(yy,labels); ax.invert_yaxis(); ax.set_xlim(0,125); ax.set_xticks([0,20,40,60,80,100]); ax.set_xticklabels(['0%','20%','40%','60%','80%','100%']); ax.set_xlabel('異常發生率')
+                        if np.isfinite(x): ax.annotate(str(txt),(x,y),xytext=(-4 if x>=72 else 4,0),textcoords='offset points',va='center',ha='right' if x>=72 else 'left',fontsize=7,color='white' if x>=72 else '#203344')
+                ax.set_yticks(yy,labels); ax.invert_yaxis(); ax.set_xlim(0,100); ax.set_xticks([0,20,40,60,80,100]); ax.set_xticklabels(['0%','20%','40%','60%','80%','100%']); ax.set_xlabel('異常發生率')
             elif typ=='scatter' and all(getattr(t,'mode',None) in ('markers','markers+text') for t in traces):
                 for t in traces:
                     ax.scatter(t.x,t.y,label=t.name); 
@@ -902,6 +952,8 @@ def style_chart(name, fig):
         fig.update_layout(legend_y=1.13,margin_t=180)
     if '停機時間期間比較' in name or '首次試塗合格率期間比較' in name:
         fig.update_layout(uniformtext=dict(minsize=10,mode='show'))
+    if (fig.layout.meta or {}).get('pareto_percent'):
+        fig.update_layout(uniformtext=dict(minsize=10,mode='hide')); fig.update_traces(textfont=dict(size=13),selector=dict(type='bar')); fig.update_traces(textfont=dict(size=13),selector=dict(type='scatter'))
     if traces and traces[0].type=='bar' and getattr(traces[0],'orientation',None)=='h':
         fig.update_layout(height=max(450,110*len(traces[0].y)+220),margin=dict(l=175,r=145,t=125,b=85),uniformtext=dict(minsize=11,mode='show'))
         fig.update_xaxes(tickangle=0); fig.update_yaxes(tickangle=0)
@@ -988,9 +1040,18 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
     rx=[lab for lab in labels if any(pd.notna(series(t).loc[lab,'試塗案件數']) for t,_ in types)]
     for typ,color in types:
         a=series(typ).reindex(rx); y=a[RATES[0]]; n=a['首次結果確認件數']; ok=(y*n/100).round()
-        text=[f'{fmt(v)}%<br>({int(k)}/{int(q)})' if pd.notna(v) and pd.notna(q) and q>0 else '' for v,k,q in zip(y,ok,n)]
-        f2.add_bar(x=rx,y=y,name=typ,marker_color=color,text=text,textposition='outside',textangle=0,cliponaxis=False,customdata=np.column_stack([ok,n]),hovertemplate='首次合格率：%{y:.2f}%<br>首次OK：%{customdata[0]:.0f}件<br>首次結果確認件數：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
-    f2.update_layout(barmode='group',bargap=.25,bargroupgap=.08); axis(f2,rx,'（有試塗案件）'); f2.update_yaxes(range=[0,120],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='首次試塗合格率')
+        text=[]; pos=[]
+        for v,k,q in zip(y,ok,n):
+            if pd.notna(v) and pd.notna(q) and q>0 and pd.notna(k):
+                if float(k)<=0:
+                    text.append(''); pos.append('none')
+                else:
+                    text.append(f'{fmt(v)}%<br>{int(k)}/{int(q)}')
+                    pos.append('inside' if float(v)>=18 else 'outside')
+            else:
+                text.append(''); pos.append('none')
+        f2.add_bar(x=rx,y=y,name=typ,marker_color=color,text=text,textposition=pos,textangle=0,cliponaxis=False,insidetextanchor='middle',textfont=dict(size=11),customdata=np.column_stack([ok,n]),hovertemplate='首次合格率：%{y:.2f}%<br>首次OK：%{customdata[0]:.0f}件<br>首次結果確認件數：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
+    f2.update_layout(barmode='group',bargap=.25,bargroupgap=.08,uniformtext_minsize=10,uniformtext_mode='hide'); axis(f2,rx,'（有試塗案件）'); f2.update_yaxes(range=[0,112],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='首次試塗合格率')
     if not any(pd.notna(series(t)[RATES[0]]).any() for t,_ in types): f2.add_annotation(text='無有效首次試塗結果',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
     timed=g[g['有效停機紀錄件數'].fillna(0).gt(0)]; tx=list(timed.index)
     for col,color in zip(TIME,['#347cbd','#31917b','#c66b4d']):
@@ -1140,10 +1201,7 @@ def main():
             period=st.radio('Task 2｜時間單位',['月','季','年'],index=0,horizontal=True,key='trend_unit_v11')
             field=st.radio('Task 4｜分析塗層',['面漆代碼','底漆代碼'],horizontal=True,key='paint_field')
             min_n=st.number_input('Task 4｜圖表每階段最少有效樣本數',min_value=1,value=3,step=1,key='paint_min_n')
-            windows_valid=ready and all(w[0]<=w[1] for w in windows) and all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1))
-            focus_options=['整體期間']+([p for p in phases] if windows_valid else [])
-            if st.session_state.get('reason_focus') not in focus_options: st.session_state['reason_focus']='整體期間'
-            focus=st.selectbox('Task 5｜異常分析階段',focus_options,key='reason_focus')
+
     d=ed.copy()
     if order_type!='全部訂單': d=d[d['訂單類型'].eq(order_type)]
     if pass_sel is not None: d=d[d['PASS類別'].isin(pass_sel)]
@@ -1277,56 +1335,46 @@ def main():
                 st.dataframe(hist[[DATE,'事件編號','訂單號碼','面漆代碼','塗料批號','實際試塗方式','PASS變更','試塗次數','次數判定依據','最終試塗結果','生產判定','最終結果判定依據',MIN,'原始列號',REMARK]].sort_values(DATE),hide_index=True,use_container_width=True)
         tables['訂單批號追溯']=d[[DATE,'事件編號','訂單號碼','面漆代碼','塗料批號','實際試塗方式','PASS變更','試塗次數','次數判定依據','最終試塗結果','生產判定','最終結果判定依據',MIN,'原始列號',REMARK]]
     def task5():
-        if render: st.header('Task 5｜試塗異常原因與塗層分析')
-        if render: st.caption('涵蓋所有試塗次序及最終OK/特採/NG案件；同一事件、同一次序、同一塗層、同一異常類別僅計一次。未明次序另列。塗層為異常發生位置或單一試塗對象合理推定，非已證實原料根因。')
-        g=d if focus=='整體期間' else compare_d[compare_d['改善階段'].eq(focus)]
+        if render: st.header('Task 5｜面漆與底漆異常改善分析')
+        # Keep one order scope and period scope for the summary and both charts.
+        use_phases=bool(ready and valid)
+        g=(compare_d if use_phases else d)
         chart_g=g[g['訂單類型'].eq(chart_type)]
         @st.cache_data(show_spinner=False)
         def get_faults(e,l,t,version): return extract_faults(e,l,t)
         faults,assess=get_faults(d,scoped_links,details,APP_VERSION)
-        # Scope the fault table to actual filtered events; preserve the original evidence.
         meta=d[['事件編號',DATE,'訂單號碼','訂單類型','PASS類別','改善階段']]
         full=faults.merge(meta,on='事件編號',how='inner')
         fc=full[full['事件編號'].isin(chart_g['事件編號'])].copy()
-        if render: st.caption('Pareto：'+chart_type+'／'+focus+'；比較圖：'+chart_type+'／全部已設定改善階段。未明次序之異常只計為案件已記錄異常，不當成已確認逐次發生次數。')
-        f_known=fc[fc['試塗序次'].notna()]
-        count=f_known.groupby(['異常塗層','異常內容']).size().rename('發生次數').reset_index()
-        unknown=fc[fc['試塗序次'].isna()].groupby(['異常塗層','異常內容'])['事件編號'].nunique().rename('次序未明案件數').reset_index()
-        count=count.merge(unknown,on=['異常塗層','異常內容'],how='outer').fillna(0)
-        count=count.sort_values(['發生次數','次序未明案件數'],ascending=False)
-        total=count['發生次數'].sum(); count['異常占比 (%)']=count['發生次數']/total*100 if total else np.nan
-        count['累積比例 (%)']=count['發生次數'].cumsum()/total*100 if total else np.nan
-        show_table(chart_type+' 塗層別試塗異常統計',count)
-        if total:
-            p=count[count['發生次數'].gt(0)].copy(); labels=p['異常塗層']+'－'+p['異常內容']; palette=dict(zip(LAYERS,['#397fbe','#318b72','#dfa44e','#986eb4','#7196aa','#a78b6d','#777777','#a1a1aa']))
-            f=go.Figure(go.Bar(x=labels,y=p['發生次數'],name='已確認次序異常次數',marker_color=p['異常塗層'].map(palette),text=p['發生次數'].map(fmt),textposition='outside',cliponaxis=False)); f.add_scatter(x=labels,y=p['累積比例 (%)'],name='累積比例',yaxis='y2',mode='lines+markers',line=dict(color='#c66b4d')); f.update_layout(yaxis2=dict(overlaying='y',side='right',range=[0,105],ticksuffix='%')); f.update_yaxes(title='異常發生次數'); show_fig(chart_type+' 塗層別試塗異常 Pareto',f)
-        if ready and valid and not compare_d.empty:
-            if render: st.subheader('塗層別改善前後異常發生率比較')
-            if render: st.caption('以案件為單位：同一案件同一塗層同一異常只計一次（不限試塗次數）。分母為該層有異常記錄或有足夠無異常證據的案件；不是全部生產訂單。未記錄不能視為無異常；各階段可判定比例不同時應審慎解讀。— 表示無可判定案件。')
-            layer=st.radio('塗層別',LAYERS,horizontal=True,key='fault_layer_v18') if render else st.session_state.get('fault_layer_v18','面漆')
-            for typ,g2 in compare_d.groupby('訂單類型'):
-                rt=fault_comparison(g2,faults,assess,phases)
-                tables[typ+' 塗層異常發生率明細']=rt
-                if not rt.empty:
-                    show_table(typ+' 塗層異常改善成效',fault_summary(rt,phases))
-                cov=assess[assess['事件編號'].isin(g2['事件編號'])].merge(g2[['事件編號','改善階段']],on='事件編號')
-                cov=cov.groupby(['異常塗層','改善階段'])['可判定'].agg(可判定案件數='sum',全部案件數='size').reset_index(); cov['待確認案件數']=cov['全部案件數']-cov['可判定案件數']
-                if render:
-                    with st.expander(typ+'｜各塗層資料確認件數'): show_table(typ+' 塗層資料確認件數',cov)
-                else: show_table(typ+' 塗層資料確認件數',cov)
-                if typ==chart_type:
-                    if render:
-                        show_fig(typ+' '+layer+'改善前後異常發生率',fault_compare_fig(rt,layer,phases))
-                    else:
-                        # Word report includes each layer with recorded faults; UI displays only selected layer.
-                        for lay in LAYERS:
-                            if rt['異常塗層'].eq(lay).any(): show_fig(typ+' '+lay+'改善前後異常發生率',fault_compare_fig(rt,lay,phases))
-        elif render: st.info('設定有效改善期間後，顯示各塗層比較。')
-        cols=[DATE,'訂單號碼','訂單類型','PASS類別','試塗序次','試塗結果','異常塗層','塗料代碼','塗料批號','異常內容','改善階段','事件編號','原始列號','判定依據']
-        if render: st.subheader('試塗異常明細表（全域篩選範圍）')
-        show_table('試塗異常明細表',full[cols].sort_values([DATE,'事件編號','試塗序次']))
-        if render: st.caption('可利用原始列號及判定依據核對擷取結果；自動辨識可能不完整，單一明示試塗塗層可合理推定；多塗層或資訊不明不強制歸類。')
-        show_table('停機時間最長TOP10',g.nlargest(10,MIN)[[DATE,'訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','試塗次數',MIN,'異常標籤','確認事項',REMARK]])
+        primary=fc[fc['異常塗層'].isin(FOCUS_LAYERS)]
+        if render:
+            st.caption(f'{chart_type}｜'+('已設定改善期間' if use_phases else '整體期間')+'｜涵蓋所有試塗次序；異常塗層不等同原料根因。')
+            if not use_phases: st.info('完成改善日期設定後，即可比較各階段異常發生率。')
+        summary,rt=task5_summary(chart_g,faults,assess,phases if use_phases else [])
+        if render: st.subheader('面漆與底漆異常改善成效彙整表')
+        show_table(chart_type+' 面漆與底漆異常改善成效',summary)
+        if render: st.caption('異常案件數：同一案件同一塗層同類異常只計一次；各階段＝異常案件數／該塗層可判定案件數；—表示無可判定案件；pp為百分點（後−前），負值表示下降。未記錄不等於無異常。')
+        if render and use_phases:
+            st.caption('各階段總案件：'+'；'.join(f'{p} {int(chart_g["改善階段"].eq(p).sum())}件' for p in phases))
+        if use_phases and not rt.empty:
+            show_fig(chart_type+' 面漆與底漆改善前後異常發生率',fault_compare_fig(rt,None,phases))
+        if not primary[primary['試塗序次'].notna()].empty:
+            show_fig(chart_type+' 面漆與底漆異常 Pareto',fault_pareto_fig(primary))
+        if render:
+            missing=int(primary['試塗序次'].isna().sum())
+            st.caption(f'Pareto分母為面漆與底漆已辨識試塗次序的異常次數；同事件同次序同層同類去重。次序未明異常紀錄 {missing} 筆仍納入上方案件統計，不當成已確認逐次發生次數。')
+        # Preserve all layers and evidence for audit and Excel, not additional main tables.
+        cols=[DATE,'訂單號碼','訂單類型','PASS類別','試塗序次','異常塗層','塗料代碼','塗料批號','異常內容','改善階段','事件編號','原始列號','判定依據','試塗結果']
+        detail_table=full[cols].sort_values([DATE,'事件編號','試塗序次'])
+        tables['試塗異常明細表']=detail_table
+        for typ,g2 in g.groupby('訂單類型'):
+            _,audit_rt=task5_summary(g2,faults,assess,phases if use_phases else [])
+            tables[typ+' 異常發生率稽核']=audit_rt
+        if render:
+            with st.expander('異常明細與原始紀錄（需要時查閱）',expanded=False):
+                st.caption('含背底漆、背面漆、製程及未確認塗層；不納入上方面漆與底漆主圖表。')
+                st.dataframe(fc[cols].sort_values([DATE,'事件編號','試塗序次']),hide_index=True,use_container_width=True)
+        tables['停機時間最長TOP10']=chart_g.nlargest(10,MIN)[[DATE,'訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','試塗次數',MIN,'異常標籤','確認事項',REMARK]]
     tasks={pages[1]:task2,pages[2]:task3,pages[3]:task4,pages[4]:task5}
     if page in tasks:
         tasks[page]()
@@ -1336,7 +1384,7 @@ def main():
     settings=f'{APP_VERSION}；工作表 {sheet}；資料來源 {source_mode}；43CP；整體期間 {overall}；訂單類型 {order_type}；圖表訂單類型 {chart_type}；單次及再試次數合理推定自動納入；改善期間設定 {ready and valid}；'+('；'.join(f'{p}: {w}' for p,w in zip(phases,windows)) if ready and valid else '未設定完整改善日期')
     st.caption('Excel包含各Task完整統計表；Word包含主要表格及圖表，過長表格截取前35筆。圖表PNG可按各圖右上角相機圖示下載。')
     # Cache report per current filtered data/settings to avoid stale downloads.
-    signature=hashlib.sha256((key+settings+d.to_json(date_format='iso',force_ascii=False)+str(field)+str(min_n)+str(focus)+str(period)+str(pass_sel)+str(only)+str(primer)+str(top)+str(orderq)).encode()).hexdigest()
+    signature=hashlib.sha256((key+settings+d.to_json(date_format='iso',force_ascii=False)+str(field)+str(min_n)+str(period)+str(pass_sel)+str(only)+str(primer)+str(top)+str(orderq)).encode()).hexdigest()
     if st.button('產生Excel與Word報告',type='primary'):
         with st.spinner('建立報告…'):
             # Collect all analysis tasks, not just the currently selected page.
