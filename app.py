@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V10.0'
+APP_VERSION='V11.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -549,13 +549,16 @@ def style_chart(name, fig):
     ncat=len(set(categories))
     long_labels=max((len(x) for x in categories),default=0)>12
     rotate=ncat>12 or (ncat>6 and long_labels)
+    date_ticks=len(fig.layout.xaxis.ticktext or ()) if fig.layout.xaxis.type=='date' else 0
+    rotate=rotate or date_ticks>12
+    tick_angle=-90 if date_ticks>24 else (-40 if rotate else 0)
     legend_rows=max(1,(len(traces)+2)//3)
     fig.update_layout(
         title=dict(text=name,font=dict(size=24),x=0.02,xanchor='left'),
         template='plotly_white',colorway=COLORS,autosize=True,
         height=700 if rotate else 640,
         font=dict(family=font,size=16,color='#203344'),
-        margin=dict(l=75,r=85,t=85,b=145 if rotate else 105+24*(legend_rows-1)),
+        margin=dict(l=75,r=85,t=85,b=165 if date_ticks>24 else (145 if rotate else 105+24*(legend_rows-1))),
         legend=dict(orientation='h',x=0.5,xanchor='center',y=1.02,yanchor='bottom',font=dict(size=15)),
         paper_bgcolor='#ffffff',plot_bgcolor='#ffffff',
         hoverlabel=dict(font=dict(size=16,family=font)),
@@ -564,7 +567,7 @@ def style_chart(name, fig):
     fig.update_layout(margin_t=125+22*(legend_rows-1))
     fig.update_xaxes(showline=True,mirror=True,linecolor='#8996a3',linewidth=1,
                      tickfont=dict(size=15),title_font=dict(size=18),automargin=True,
-                     tickangle=-40 if rotate else 0)
+                     tickangle=tick_angle)
     fig.update_yaxes(showline=True,linecolor='#8996a3',linewidth=1,
                      tickfont=dict(size=15),title_font=dict(size=18),automargin=True,
                      gridcolor='#e4e9ee')
@@ -609,8 +612,10 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
     f3.update_yaxes(title='停機時間 (min)',rangemode='tozero')
     for f in [f1,f2,f3]:
         # Date axes preserve empty periods and mark actual phase boundaries.
-        step=max(1,int(np.ceil(len(x)/18)))
-        f.update_xaxes(type='date',tickmode='array',tickvals=x[::step],ticktext=labels[::step],range=[starts[0],ends[-1]],title='統計期間',tickangle=-35 if len(x)>12 else 0)
+        step=1 if period=='月' else max(1,int(np.ceil(len(x)/18)))
+        ticklabels=[p.strftime('%Y/%m') for p in periods] if period=='月' else labels
+        f.update_xaxes(type='date',tickmode='array',tickvals=x[::step],ticktext=ticklabels[::step],range=[starts[0],ends[-1]],title='統計月份' if period=='月' else '統計期間',tickangle=-90 if period=='月' and len(x)>24 else (-35 if len(x)>12 else 0))
+        if period=='月': f.update_xaxes(hoverformat='%Y/%m')
         for i,(phase,w) in enumerate(zip(phases,windows)):
             start=max(pd.Timestamp(w[0]),pd.Timestamp(overall[0])); end=min(pd.Timestamp(w[1])+pd.Timedelta(days=1),pd.Timestamp(overall[1])+pd.Timedelta(days=1))
             if start>=end: continue
@@ -728,7 +733,7 @@ def main():
             only=st.checkbox('僅使用人工確認/已確認案件',False)
             accept_inferred=st.checkbox('接受合理推定（單次試塗）',False,help='未人工確認的推定值預設不列入次數或首試合格率。')
         with st.expander('各Task分析設定',expanded=False):
-            period=st.radio('Task 2｜時間單位',['月','季','年'],index=1,horizontal=True,key='trend_unit')
+            period=st.radio('Task 2｜時間單位',['月','季','年'],index=0,horizontal=True,key='trend_unit_v11')
             chart_type=st.radio('圖表顯示訂單類型（全部訂單時）',[NORMAL,MULTI],horizontal=True,key='chart_order_type') if order_type=='全部訂單' else order_type
             field=st.radio('Task 4｜分析塗層',['面漆代碼','底漆代碼'],horizontal=True,key='paint_field')
             min_n=st.number_input('Task 4｜圖表每階段最少有效樣本數',min_value=1,value=3,step=1,key='paint_min_n')
@@ -796,7 +801,7 @@ def main():
             return
         monthly,chartset=trend_figures(d,overall,period,chart_type,phases if valid and ready else (),windows if valid and ready else ())
         if render:
-            st.caption('次數分布及停機趨勢：'+chart_type+'；首次合格率：依全域訂單條件顯示。可在左側各Task分析設定切換圖表訂單類型。')
+            st.caption('統計單位：'+period+'；次數分布及停機趨勢：'+chart_type+'；首次合格率依全域訂單條件顯示。無資料月份保留空白；可縮放圖表或調整整體分析期間。左側各Task分析設定可切換統計單位及圖表訂單類型。')
             if valid and ready: st.caption('陰影及虛線為已確認改善期間；跨改善日的月/季/年仍以整個統計期間彙總，精確比較請見Task 3。')
         for name,fig in chartset.items(): show_fig(name,fig)
         maincols=['期間','訂單類型',*KPI]
