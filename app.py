@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V22.0'
+APP_VERSION='V23.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1143,17 +1143,38 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
     else: f4.update_yaxes(range=[0,max(1.5,float(unknown['次數未確認案件數'].max())*1.25)])
     # Grouped bars show the actual numerator/denominator, including explicit 0%; absent results stay blank.
     types=[(t,c) for t,c in [(NORMAL,'#347cbd'),(MULTI,'#d6923d')] if t in set(monthly['訂單類型'])]
-    rx=[lab for lab in labels if any(pd.notna(series(t).loc[lab,RATES[0]]) and series(t).loc[lab,'首次結果確認件數']>0 for t,_ in types)]
+    def _ok_count(s, lab):
+        try:
+            v=s.loc[lab, RATES[0]]; q=s.loc[lab, '首次結果確認件數']
+            if pd.notna(v) and pd.notna(q) and q>0:
+                return round(float(v)*float(q)/100.0)
+        except Exception:
+            pass
+        return np.nan
+    # Only show months where at least one order type has at least one first-pass OK case.
+    rx=[]
+    for lab in labels:
+        show=False
+        for t,_ in types:
+            s=series(t)
+            k=_ok_count(s, lab)
+            if pd.notna(k) and k>0:
+                show=True; break
+        if show: rx.append(lab)
     for typ,color in types:
         a=series(typ).reindex(rx); y=a[RATES[0]]; n=a['首次結果確認件數']; ok=(y*n/100).round()
-        text=[]; pos=[]
+        text=[]; pos=[]; yy=[]
         for v,k,q in zip(y,ok,n):
             if pd.notna(v) and pd.notna(q) and q>0 and pd.notna(k):
-                text.append(f'{fmt(v)}%<br>({int(k)}/{int(q)})')
-                pos.append('outside')
+                if float(k)>0 and float(v)>0:
+                    text.append(f'{fmt(v)}%<br>({int(k)}/{int(q)})')
+                    pos.append('outside')
+                    yy.append(v)
+                else:
+                    text.append(''); pos.append('none'); yy.append(v)
             else:
-                text.append(''); pos.append('none')
-        f2.add_bar(x=rx,y=y,name=typ,marker_color=color,text=text,textposition=pos,textangle=0,cliponaxis=False,insidetextanchor='middle',textfont=dict(size=11),customdata=np.column_stack([ok,n]),hovertemplate='首次合格率：%{y:.2f}%<br>首次OK：%{customdata[0]:.0f}件<br>首次結果確認件數：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
+                text.append(''); pos.append('none'); yy.append(v)
+        f2.add_bar(x=rx,y=yy,name=typ,marker_color=color,text=text,textposition=pos,textangle=0,cliponaxis=False,insidetextanchor='middle',textfont=dict(size=11),customdata=np.column_stack([ok,n]),hovertemplate='首次合格率：%{y:.2f}%<br>首次OK：%{customdata[0]:.0f}件<br>首次結果確認件數：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
     f2.update_layout(barmode='group',bargap=.25,bargroupgap=.08,uniformtext_minsize=10,uniformtext_mode='hide'); axis(f2,rx,'（有有效首次結果）'); f2.update_yaxes(range=[0,112],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='首次試塗合格率')
     if not any(pd.notna(series(t)[RATES[0]]).any() for t,_ in types): f2.add_annotation(text='無有效首次試塗結果',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
     timed=g[g['有效停機紀錄件數'].fillna(0).gt(0)]; tx=list(timed.index)
