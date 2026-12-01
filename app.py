@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V11.0'
+APP_VERSION='V13.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -361,6 +361,15 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
     return pd.DataFrame(result,columns=cols),pd.DataFrame(detail,columns=['事件編號','試塗序次','紀錄結果','結果判定方式','原始片段']),links,candidate_df,audit
 
 
+# V13: concise operational view; full evidence and derived columns remain internal.
+EVENT_MAIN_COLUMNS=['事件編號',DATE,'訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','塗料批號','試塗次數','首次試塗結果','最終試塗結果','生產判定',MIN,'異常標籤','資料狀態','確認事項','納入分析']
+
+def event_main_view(d):
+    return d[[c for c in EVENT_MAIN_COLUMNS+['改善階段'] if c in d.columns]].copy()
+
+def event_export_tables(d):
+    return {'試塗案件':event_main_view(d),'試塗案件完整稽核':d.copy()}
+
 def ensure_outcome_columns(d):
     # Older session/editor frames may predate V8. Missing is unknown, never NG/OK.
     defaults={'最終試塗結果':UNKNOWN,'生產判定':UNKNOWN,'最終結果判定依據':'缺少欄位，待確認','採用試塗次序':np.nan}
@@ -479,7 +488,7 @@ def word_bytes(tables,figures,settings):
     doc=Document(); style=doc.styles['Normal']; style.font.name='Arial'; style.font.size=Pt(9); style._element.get_or_add_rPr().rFonts.set(qn('w:eastAsia'),'Microsoft JhengHei')
     doc.add_heading('43CP PVF 試塗效率與塗料品質改善成效分析',0); doc.add_paragraph(settings); doc.add_paragraph('以試塗事件為統計單位；多PASS與試塗次數分開。次數分布以全部案件為分母（含次數未確認）；首次合格率與重複試塗率各用確認件數。最終合格率使用已確認OK、NG、特採；退料率使用已確認退料（含推定）或可投產案件，單純NG而未明退料者不納入。未確認及推定資料須核對。停機為紀錄時間，非純試塗時間。日期比較不代表因果。')
     for name,d in tables.items():
-        if name in ['試塗案件','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
+        if name in ['試塗案件','試塗案件完整稽核','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
         doc.add_heading(name,1)
         if len(d.columns)>10:
             # Wide tables are transposed in chunks, or split into readable column blocks.
@@ -688,32 +697,42 @@ def main():
             st.caption("僅顯示PVF試塗案件及其來源紀錄；PVF其他待核對紀錄不計入統計。含覆塗、試製或特殊核准者仍須確認。")
             st.info('分析工作表：'+sheet+'｜'+source_mode)
             st.caption('依PVF、PNB、批號及關聯紀錄自動辨識；單次推定預設不納入次數KPI；合併及PASS變更需核對；交接時間不計入試塗停機。')
-            st.dataframe(pd.DataFrame([{'辨識方式':k,'筆數':v} for k,v in audit.items() if k.endswith('辨識筆數')]),hide_index=True)
-            st.caption('僅統計PVF試塗來源紀錄；辨識方式可能重疊，不可直接相加。')
-            edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
-            statuses=['OK','NG','特採','特採待確認',UNKNOWN]
-            cfg={'事件編號':st.column_config.TextColumn(disabled=True),'線別':st.column_config.TextColumn(disabled=True),'原始列號':st.column_config.TextColumn(disabled=True),REMARK:st.column_config.TextColumn(disabled=True,width='large'),'來源筆數':st.column_config.NumberColumn(disabled=True),'試塗次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),'已知至少次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),MIN:st.column_config.NumberColumn(min_value=0,format='%.2f'),'首次試塗結果':st.column_config.SelectboxColumn(options=statuses),'最終試塗結果':st.column_config.SelectboxColumn(options=statuses),'生產判定':st.column_config.SelectboxColumn(options=['可投產','不投產','退料','推定退料','特採投產','特採待確認',UNKNOWN]),'最終結果判定依據':st.column_config.TextColumn(disabled=True,width='large'),'訂單類型':st.column_config.SelectboxColumn(options=[NORMAL,MULTI]),'資料狀態':st.column_config.SelectboxColumn(options=['已確認','待確認']),'主要異常':st.column_config.SelectboxColumn(options=[UNKNOWN,*REASONS.keys(),'其他']),'納入分析':st.column_config.CheckboxColumn(),'重複試塗':st.column_config.TextColumn(disabled=True)}
-            st.caption('切換Task前請先按「套用人工確認及修正」，已儲存的修正會保留於本次使用階段。')
-            with st.form('edit_form_'+key+'_'+str(st.session_state['editor_version'])):
-                edited=st.data_editor(edit,column_config=cfg,hide_index=True,height=430,num_rows='fixed',use_container_width=True,key='editor_'+key+'_'+str(st.session_state['editor_version']))
-                saved=st.form_submit_button('套用人工確認及修正',type='primary')
-            if saved:
-                changed_count=~(edited['試塗次數'].eq(edit['試塗次數'])|(edited['試塗次數'].isna()&edit['試塗次數'].isna())); edited.loc[changed_count,'次數判定方式']='人工確認'; edited.loc[changed_count,'次數判定依據']='人工修正（原始紀錄保留）';
-                st.session_state['edited']=normalize_edits(edited); st.session_state['editor_version']+=1; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None); st.rerun()
+        edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
+        statuses=['OK','NG','特採','特採待確認',UNKNOWN]
+        cfg={'事件編號':st.column_config.TextColumn(disabled=True),'線別':st.column_config.TextColumn(disabled=True),'原始列號':st.column_config.TextColumn(disabled=True),REMARK:st.column_config.TextColumn(disabled=True,width='large'),'來源筆數':st.column_config.NumberColumn(disabled=True),'試塗次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),'已知至少次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),MIN:st.column_config.NumberColumn(min_value=0,format='%.2f'),'首次試塗結果':st.column_config.SelectboxColumn(options=statuses),'最終試塗結果':st.column_config.SelectboxColumn(options=statuses),'生產判定':st.column_config.SelectboxColumn(options=['可投產','不投產','退料','推定退料','特採投產','特採待確認',UNKNOWN]),'最終結果判定依據':st.column_config.TextColumn(disabled=True,width='large'),'訂單類型':st.column_config.SelectboxColumn(options=[NORMAL,MULTI]),'資料狀態':st.column_config.SelectboxColumn(options=['已確認','待確認']),'主要異常':st.column_config.SelectboxColumn(options=[UNKNOWN,*REASONS.keys(),'其他']),'納入分析':st.column_config.CheckboxColumn(),'重複試塗':st.column_config.TextColumn(disabled=True)}
+        st.subheader('PVF 試塗案件確認')
+        st.caption('主表僅顯示分析必要欄位；其他欄位保留於完整稽核，必要時可透過表格欄位設定顯示。')
+        st.caption('切換Task前請先按「套用人工確認及修正」，已儲存的修正會保留於本次使用階段。')
+        with st.form('edit_form_'+key+'_'+str(st.session_state['editor_version'])):
+            edited=st.data_editor(edit,column_order=EVENT_MAIN_COLUMNS,column_config=cfg,hide_index=True,height=430,num_rows='fixed',use_container_width=True,key='editor_'+key+'_'+str(st.session_state['editor_version']))
+            saved=st.form_submit_button('套用人工確認及修正',type='primary')
+        if saved:
+            # Keep hidden columns even if a frontend returns only visible columns.
+            if not set(edit.columns).issubset(edited.columns):
+                merged=edit.set_index('事件編號',drop=False).copy()
+                supplied=edited.set_index('事件編號',drop=False)
+                for c in supplied.columns:
+                    if c!='事件編號' and c in merged.columns: merged.loc[supplied.index,c]=supplied[c]
+                edited=merged.reset_index(drop=True)
+            changed_count=~(edited['試塗次數'].eq(edit['試塗次數'])|(edited['試塗次數'].isna()&edit['試塗次數'].isna())); edited.loc[changed_count,'次數判定方式']='人工確認'; edited.loc[changed_count,'次數判定依據']='人工修正（原始紀錄保留）';
+            st.session_state['edited']=normalize_edits(edited); st.session_state['editor_version']+=1; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None); st.rerun()
+        with st.expander('完整稽核與原始紀錄（需要時查看）',expanded=False):
             ed=normalize_edits(st.session_state['edited']);
             cov=metrics(ed); st.dataframe(pd.DataFrame([{'資料項目':'試塗次數','有效件數':cov['試塗次數確認件數']},{'資料項目':'首次結果','有效件數':cov['首次結果確認件數']},{'資料項目':'最終結果','有效件數':cov['最終結果確認件數']},{'資料項目':'退料判定','有效件數':cov['退料判定確認件數']},{'資料項目':'重複試塗','有效件數':cov['重複試塗確認件數']},{'資料項目':'停機時間','有效件數':cov['有效停機紀錄件數']}]).assign(總案件=len(ed)),hide_index=True)
-            tabs=st.tabs(['PVF來源紀錄','PVF逐次紀錄（擷取證據）','PVF待核對試塗紀錄','PVF辨識統計'])
-            for tab,table in zip(tabs,[links,details,candidates,pd.DataFrame([audit])]):
+            tabs=st.tabs(['完整案件稽核','PVF來源紀錄','PVF逐次紀錄（擷取證據）','PVF待核對試塗紀錄','PVF辨識統計'])
+            for tab,table in zip(tabs,[ed,links,details,candidates,pd.DataFrame([audit])]):
                 with tab: st.dataframe(table,use_container_width=True,hide_index=True)
-            st.download_button('下載標準化資料與稽核 Excel',excel_bytes({'試塗案件':ed,'試塗明細':details,'來源紀錄':links,'PVF待核對試塗紀錄':candidates,'資料稽核':pd.DataFrame([audit])}),'PVF_normalized.xlsx')
-            if st.button('還原自動擷取結果'):
-                st.session_state['edited']=events.copy(); st.session_state['editor_version']+=1; st.rerun()
+        st.download_button('下載標準化資料與稽核 Excel',excel_bytes({**event_export_tables(ed),'試塗明細':details,'來源紀錄':links,'PVF待核對試塗紀錄':candidates,'資料稽核':pd.DataFrame([audit])}),'PVF_normalized.xlsx')
+        if st.button('還原自動擷取結果'):
+            st.session_state['edited']=events.copy(); st.session_state['editor_version']+=1; st.rerun()
     ed=normalize_edits(st.session_state['edited']); ed=ed[ed['納入分析'].fillna(False)&ed[DATE].notna()].copy()
     if ed.empty: st.warning('無有效日期或納入分析案件。'); st.stop()
     lo,hi=ed[DATE].min().date(),ed[DATE].max().date()
     with st.sidebar:
         st.header('全域分析條件設定')
         order_type=st.selectbox('訂單類型',['全部訂單',NORMAL,MULTI],key='order_type_v10')
+        # Keep the existing chart switch visible, directly below the global order filter.
+        chart_type=st.radio('圖表顯示訂單類型',[NORMAL,MULTI],horizontal=True,key='chart_order_type',help='只切換分布、停機等分組圖表；全部訂單的KPI、統計表及首次合格率比較不變。') if order_type=='全部訂單' else order_type
         overall=st.date_input('整體分析期間',(lo,hi),min_value=lo,max_value=hi,key='overall_'+key)
         st.subheader('改善期間設定')
         mode=st.selectbox('改善階段',['兩階段','三階段'],key='phase_mode_v10')
@@ -734,7 +753,6 @@ def main():
             accept_inferred=st.checkbox('接受合理推定（單次試塗）',False,help='未人工確認的推定值預設不列入次數或首試合格率。')
         with st.expander('各Task分析設定',expanded=False):
             period=st.radio('Task 2｜時間單位',['月','季','年'],index=0,horizontal=True,key='trend_unit_v11')
-            chart_type=st.radio('圖表顯示訂單類型（全部訂單時）',[NORMAL,MULTI],horizontal=True,key='chart_order_type') if order_type=='全部訂單' else order_type
             field=st.radio('Task 4｜分析塗層',['面漆代碼','底漆代碼'],horizontal=True,key='paint_field')
             min_n=st.number_input('Task 4｜圖表每階段最少有效樣本數',min_value=1,value=3,step=1,key='paint_min_n')
             windows_valid=ready and all(w[0]<=w[1] for w in windows) and all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1))
@@ -760,9 +778,12 @@ def main():
     scoped_links=links[links['事件編號'].isin(d['事件編號'])]
     scoped_used=scoped_links['PVF判定依據'].fillna('').str.split(' / ')
     scoped_audit={'PVF試塗案件數':len(d),'PVF試塗來源紀錄筆數':len(scoped_links),'PVF自動合併紀錄筆數':max(0,len(scoped_links)-len(d)),'PVF待確認案件數':int(d['資料狀態'].ne('已確認').sum()),**{k+'辨識筆數':int(scoped_used.map(lambda x:k in x).sum()) for k in ['PVF關鍵字','PNB塗料代碼','塗料批號比對','關聯紀錄']}}
-    tables={'試塗案件':d,'試塗明細':details[details['事件編號'].isin(d['事件編號'])],'來源紀錄':scoped_links,'資料稽核':pd.DataFrame([scoped_audit])}
+    tables={**event_export_tables(d),'試塗明細':details[details['事件編號'].isin(d['事件編號'])],'來源紀錄':scoped_links,'資料稽核':pd.DataFrame([scoped_audit])}
     available_types=set(d['訂單類型'])
-    if chart_type not in available_types and available_types: chart_type=sorted(available_types)[0]
+    if chart_type not in available_types and available_types:
+        requested_chart_type=chart_type
+        chart_type=sorted(available_types)[0]
+        if page!=pages[0]: st.info(f'目前篩選範圍內無{requested_chart_type}資料，圖表暫顯示{chart_type}。請調整分析條件。')
     render=True
     def show_table(name,df):
         tables[name]=df
@@ -801,7 +822,7 @@ def main():
             return
         monthly,chartset=trend_figures(d,overall,period,chart_type,phases if valid and ready else (),windows if valid and ready else ())
         if render:
-            st.caption('統計單位：'+period+'；次數分布及停機趨勢：'+chart_type+'；首次合格率依全域訂單條件顯示。無資料月份保留空白；可縮放圖表或調整整體分析期間。左側各Task分析設定可切換統計單位及圖表訂單類型。')
+            st.caption('統計單位：'+period+'；次數分布及停機趨勢：'+chart_type+'；首次合格率依全域訂單條件顯示。無資料月份保留空白；可縮放圖表或調整整體分析期間。左側「圖表顯示訂單類型」可直接切換一般／多PASS訂單；時間單位可於各Task分析設定切換。')
             if valid and ready: st.caption('陰影及虛線為已確認改善期間；跨改善日的月/季/年仍以整個統計期間彙總，精確比較請見Task 3。')
         for name,fig in chartset.items(): show_fig(name,fig)
         maincols=['期間','訂單類型',*KPI]
