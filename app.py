@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V21.0'
+APP_VERSION='V22.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -940,7 +940,7 @@ def _scatter_labels(fig, width, height):
 
 
 def style_chart(name, fig):
-    """Reserve physical space per category; never force text into narrow bars."""
+    """Compact viewport-fit layout; browser resolves residual label collisions."""
     font='Microsoft JhengHei, Noto Sans CJK TC, PingFang TC, Arial, sans-serif'
     traces=list(fig.data); bars=[t for t in traces if t.type=='bar']
     horizontal=bool(bars and bars[0].orientation=='h')
@@ -951,25 +951,25 @@ def style_chart(name, fig):
     phases=(fig.layout.meta or {}).get('phase_groups',[])
     angle=-45 if ncat>10 or max((len(x) for x in categories),default=0)>12 else 0
     top=180 if phases else 125; bottom=155 if angle else 100
-    width=1100; height=700; left=90; right=65
-    if bars and not horizontal:
-        # Grouped bars need enough width for every label, including two-line rate/count labels.
-        slot=max(130, nbar*62+26) if grouped_bars else (155 if pareto else 125)
-        width=max(width,left+right+ncat*slot)
+    width=1100; height=590; left=75; right=45
     if horizontal:
-        height=max(640,135*len(bars[0].y)+245); left=240; right=75; width=max(width,1180)
-    if pareto: bottom=190; angle=0
+        height=min(720,max(480,46*len(bars[0].y)+210)); left=205; right=65
+    if pareto: bottom=175; angle=-45 if ncat>7 else 0
+    if ncat>20 and not horizontal: angle=-60; bottom=150 if not pareto else 190
+    top=145 if phases else 105
     fig.update_layout(title=dict(text=name,font=dict(size=24),x=.02,xanchor='left'),template='plotly_white',colorway=COLORS,autosize=False,width=width,height=height,font=dict(family=font,size=16,color='#203344'),margin=dict(l=left,r=right,t=top,b=bottom),legend=dict(orientation='h',x=0,xanchor='left',y=1.13 if phases else 1.04,yanchor='bottom',font=dict(size=14)),paper_bgcolor='#fff',plot_bgcolor='#fff',hoverlabel=dict(font=dict(size=15,family=font)),uniformtext=dict(minsize=11,mode='hide'))
     fig.update_xaxes(showline=True,mirror=True,linecolor='#8996a3',linewidth=1,tickfont=dict(size=14),title_font=dict(size=16),automargin=True,tickangle=0 if horizontal else angle)
     fig.update_yaxes(showline=True,linecolor='#8996a3',linewidth=1,tickfont=dict(size=14),title_font=dict(size=16),automargin=True,gridcolor='#e4e9ee',tickangle=0)
     for t in traces:
         if t.type=='bar':
             t.update(textfont=dict(size=13),insidetextanchor='middle',textangle=0,cliponaxis=False)
-            if grouped_bars: t.update(textposition='outside',outsidetextfont=dict(size=13,color='#203344'))
+            if grouped_bars:
+                t.update(textposition='outside',outsidetextfont=dict(size=12,color='#203344'),textangle=0)
         elif t.type=='scatter':
             if 'lines' in (t.mode or ''): t.update(line=dict(width=2.5),marker=dict(size=8))
         elif t.type=='box': t.update(line=dict(width=2),marker=dict(size=8,opacity=.7))
     if grouped_bars:
+        fig.update_layout(uniformtext=None)
         # Do not rely on Plotly's automatic inside/outside text resizing.
         # Extra vertical headroom accommodates two-line text at the highest bar.
         fig.update_layout(bargap=.26,bargroupgap=.15)
@@ -986,7 +986,7 @@ def style_chart(name, fig):
         # Put bar count/share on its own axis-label line. The cumulative labels
         # occupy the plot only; this also resolves the unavoidable first-point collision.
         ticktext=[f'{str(x).replace("－","<br>",1)}<br>{fmt(v)}%（{int(n)}次）' for x,v,n in zip(bar.x,bar.y,bar.customdata)]
-        fig.update_xaxes(tickmode='array',tickvals=list(bar.x),ticktext=ticktext,tickangle=0)
+        fig.update_xaxes(tickmode='array',tickvals=list(bar.x),ticktext=ticktext,tickangle=angle)
         bar.update(textposition='none')
         line.update(textfont=dict(size=13,color='#a76320'),textposition=['bottom center' if v>=90 else 'top center' for v in line.y])
         fig.update_yaxes(range=[0,100])
@@ -997,22 +997,51 @@ def style_chart(name, fig):
     hidden=0
     if traces and not bars and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
         hidden=_scatter_labels(fig,width,height)
-    meta=dict(fig.layout.meta or {}); meta.update(min_chart_width=width,hidden_scatter_labels=hidden); fig.update_layout(meta=meta)
+    meta=dict(fig.layout.meta or {}); meta.update(viewport_fit=True,hidden_scatter_labels=hidden); fig.update_layout(meta=meta)
     return fig
 
 
 def chart_html(fig, name):
-    """Self-contained scrollable Plotly HTML. Never compress a dense chart to the viewport."""
+    """Fit viewport, then suppress only colliding rendered SVG labels."""
     import html
-    width=int(fig.layout.width or 1100); height=int(fig.layout.height or 700)
-    config={'toImageButtonOptions':{'format':'png','filename':name,'scale':2},'displaylogo':False,'responsive':False}
-    body=fig.to_html(full_html=False,include_plotlyjs=True,config=config,div_id='pvf_chart')
-    # The drawing canvas may expand on a wide desktop but must never shrink below
-    # the calculated label-safe width. Image export uses the actual canvas dimensions.
-    script="""<script>(function(){const gd=document.getElementById('pvf_chart'); const host=document.getElementById('pvf_scroll');
-    function resize(){if(!gd||!gd._fullLayout)return; const w=Math.max(MINWIDTH,host.clientWidth-4); if(Math.abs(gd._fullLayout.width-w)>2)Plotly.relayout(gd,{width:w});}
-    if(window.ResizeObserver)new ResizeObserver(resize).observe(host); window.addEventListener('load',resize); resize();})();</script>""".replace('MINWIDTH',str(width))
-    return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>'+html.escape(name)+'</title><style>html,body{margin:0;background:#fff;}#pvf_scroll{width:100%;overflow-x:auto;overflow-y:hidden;padding-bottom:12px;box-sizing:border-box;} .plotly-graph-div{flex:none;}</style></head><body><div id="pvf_scroll">'+body+'</div>'+script+'</body></html>'
+    config={'toImageButtonOptions':{'format':'png','filename':name,'scale':2},'displaylogo':False,'responsive':True}
+    body=fig.to_html(full_html=False,include_plotlyjs=True,config=config,div_id='pvf_chart',default_width='100%')
+    script=r"""<script>(function(){
+    const gd=document.getElementById('pvf_chart'),host=document.getElementById('pvf_host');
+    let queued=false,resizing=false;
+    const sel='.barlayer .bartext, .scatterlayer .textpoint text, .infolayer .annotation-text, .xaxislayer-above .xtick text, .yaxislayer-above .ytick text';
+    function overlaps(a,b){return a.right+2>b.left&&a.left-2<b.right&&a.bottom+2>b.top&&a.top-2<b.bottom;}
+    function resolve(){
+      if(!gd._fullLayout)return;
+      const nodes=[...gd.querySelectorAll(sel)];
+      if(gd._fullLayout.barmode==='group'){
+        nodes.filter(e=>e.classList.contains('bartext')&&e.classList.contains('bartext-outside')).forEach(e=>{
+          const tf=e.getAttribute('transform')||'';
+          e.setAttribute('transform',tf.replace(/scale\([^)]*\)/g,''));
+          e.style.fontSize='11px';
+        });
+      }
+      nodes.forEach(e=>{if(e.dataset.pvfBase){e.setAttribute('transform',e.dataset.pvfBase);delete e.dataset.pvfBase;}if(e.dataset.pvfHidden==='1'){e.style.visibility='';delete e.dataset.pvfHidden;}});
+      let occupied=[],hidden=0;const frame=host.getBoundingClientRect();
+      const keep=e=>{
+        if(!e.textContent.trim()||getComputedStyle(e).display==='none'||getComputedStyle(e).visibility==='hidden')return;
+        let r=e.getBoundingClientRect();if(!r.width||!r.height)return;
+        if(e.classList.contains('bartext-outside')&&gd._fullLayout.barmode==='group'&&!gd.data.some(t=>t.orientation==='h')&&occupied.some(b=>overlaps(r,b))){
+          const base=e.getAttribute('transform')||'';
+          for(const dy of [12,24,36]){e.setAttribute('transform','translate(0,-'+dy+') '+base);const shifted=e.getBoundingClientRect();if(!occupied.some(b=>overlaps(shifted,b))&&shifted.top>=frame.top+100){e.dataset.pvfBase=base;r=shifted;break;}e.setAttribute('transform',base);}
+        }
+        if(r.left<frame.left-1||r.right>frame.right+1||occupied.some(b=>overlaps(r,b))){e.style.visibility='hidden';e.dataset.pvfHidden='1';hidden++;}else occupied.push(r);
+      };
+      nodes.filter(e=>e.classList.contains('annotation-text')).forEach(keep);
+      nodes.filter(e=>e.closest('.xtick,.ytick')).forEach(keep);
+      nodes.filter(e=>!e.classList.contains('annotation-text')&&!e.closest('.xtick,.ytick')).sort((a,b)=>a.getBoundingClientRect().left-b.getBoundingClientRect().left||a.getBoundingClientRect().top-b.getBoundingClientRect().top).forEach(keep);
+      host.dataset.hiddenLabels=String(hidden);
+    }
+    function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;resolve();});}
+    function resize(){if(!gd._fullLayout||resizing)return;const w=Math.max(1,Math.floor(host.clientWidth));if(Math.abs(gd._fullLayout.width-w)>2){resizing=true;Plotly.relayout(gd,{width:w,autosize:false}).then(()=>{resizing=false;schedule();}).catch(()=>{resizing=false;});}else schedule();}
+    function init(){if(!gd._fullLayout||!gd.on){setTimeout(init,30);return;}gd.on('plotly_afterplot',schedule);if(window.ResizeObserver)new ResizeObserver(resize).observe(host);window.addEventListener('resize',resize);resize();}
+    init();})();</script>"""
+    return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>'+html.escape(name)+'</title><style>html,body{margin:0;background:#fff;width:100%;}#pvf_host{width:100%;overflow:hidden;box-sizing:border-box;} .plotly-graph-div{max-width:100%;}</style></head><body><div id="pvf_host">'+body+'</div>'+script+'</body></html>'
 
 
 def reduce_export_label_overlap(fig, ax):
@@ -1074,7 +1103,7 @@ def mark_trend_phases(fig, bins, labels, phases):
         color=palette[phase]
         fig.add_shape(type='rect',xref='x',yref='paper',x0=a-.5,x1=b+.5,y0=0,y1=1,fillcolor=color,opacity=.075,line_width=0,layer='below')
         if j: fig.add_shape(type='line',xref='x',yref='paper',x0=a-.5,x1=a-.5,y0=0,y1=1,line=dict(color='#64748b',dash='dash',width=1.8))
-        fig.add_annotation(x=a-.43,y=1.035,xanchor='left',xref='x',yref='paper',text=phase,showarrow=False,font=dict(size=14,color=color),yanchor='bottom',bgcolor='rgba(255,255,255,.85)')
+        fig.add_annotation(x=(a+b)/2,y=1.035,xanchor='center',xref='x',yref='paper',text=(chr(65+list(phases).index(phase)) if phase in phases and b-a+1<=2 else phase),hovertext=phase,showarrow=False,font=dict(size=13,color=color),yanchor='bottom')
     fig.update_layout(meta={'phase_groups':groups,'phase_colors':palette})
 
 
@@ -1125,7 +1154,7 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
             else:
                 text.append(''); pos.append('none')
         f2.add_bar(x=rx,y=y,name=typ,marker_color=color,text=text,textposition=pos,textangle=0,cliponaxis=False,insidetextanchor='middle',textfont=dict(size=11),customdata=np.column_stack([ok,n]),hovertemplate='首次合格率：%{y:.2f}%<br>首次OK：%{customdata[0]:.0f}件<br>首次結果確認件數：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
-    f2.update_layout(barmode='group',bargap=.25,bargroupgap=.08,uniformtext_minsize=10,uniformtext_mode='hide'); axis(f2,rx,'（有試塗案件）'); f2.update_yaxes(range=[0,112],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='首次試塗合格率')
+    f2.update_layout(barmode='group',bargap=.25,bargroupgap=.08,uniformtext_minsize=10,uniformtext_mode='hide'); axis(f2,rx,'（有有效首次結果）'); f2.update_yaxes(range=[0,112],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='首次試塗合格率')
     if not any(pd.notna(series(t)[RATES[0]]).any() for t,_ in types): f2.add_annotation(text='無有效首次試塗結果',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
     timed=g[g['有效停機紀錄件數'].fillna(0).gt(0)]; tx=list(timed.index)
     for col,color in zip(TIME,['#347cbd','#31917b','#c66b4d']):
@@ -1311,7 +1340,7 @@ def main():
         from streamlit.components.v1 import html as component_html
         html_doc=chart_html(fig,name)
         component_html(html_doc,height=int(fig.layout.height)+24,scrolling=False)
-        if int(fig.layout.width)>1200: st.caption('圖表可左右捲動；維持欄距及標籤字級，避免重疊。')
+        st.caption('圖表自動配合畫面寬度；密集標籤僅保留不重疊者，完整數值可於滑鼠提示及統計表查看。')
         if (fig.layout.meta or {}).get('hidden_scatter_labels',0): st.caption('密集點位的部分代碼改由滑鼠提示及上方統計表查看。')
         st.download_button('下載互動圖表 HTML',html_doc,file_name=name+'.html',key='html_'+name)
     def bar(df,x,ys,stack=False):
@@ -1340,7 +1369,7 @@ def main():
         monthly,chartset=trend_figures(d,overall,period,chart_type,phases if valid and ready else (),windows if valid and ready else ())
         if render:
             st.caption('統計單位：'+period+'；次數分布及停機趨勢：'+chart_type+'；首次合格率依全域訂單條件顯示。次數圖及首次合格率圖省略無相應案件的期間（不代表其餘月份未生產）；停機圖亦僅顯示有有效停機紀錄的期間，柱上標示分鐘數，月份下方標示有效件數。左側「圖表顯示訂單類型」可直接切換一般／多PASS訂單；時間單位可於各Task分析設定切換。')
-            if valid and ready: st.caption('虛線與標籤區分改善階段；同一月份跨越改善界線時依實際日期分段統計，未選期間不歸入改善前後。')
+            if valid and ready: st.caption('虛線區分改善階段；窄區段以A/B/C表示（依設定順序）。同一月份跨越改善界線時依實際日期分段統計，未選期間不歸入改善前後。')
         if render: st.caption('次數趨勢：柱高為實際案件數，色塊直接標示件數；比例見滑鼠提示及統計表（分母為次數已確認件數）。')
         for name,fig in chartset.items():
             if '次數待確認案件趨勢' not in name: show_fig(name,fig)
