@@ -4,6 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
+APP_VERSION='V9.1'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -185,7 +186,7 @@ def scope(t):
     if re.search(r'試塗\s*\(\s*TEXTURE',t,re.I): return False
     return bool(re.search(r'PVF|PNB',t,re.I) and re.search(r'試塗|試覆塗',t))
 
-def parse_source(df, source_sheet='Sheet1'):
+def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
     df=df.copy(); df.columns=[norm(c) for c in df.columns]
     missing=[x for x in REQUIRED if x not in df];
     if missing: raise ValueError('缺少欄位：'+', '.join(missing))
@@ -230,6 +231,11 @@ def parse_source(df, source_sheet='Sheet1'):
         pno,multi,pnote=pass_info(t); actual,changed=route_mode(t,multi); fr,plain=generic_result(t)
         trial_kind=bool(re.search(r'產品試製|試塗',norm(r['停機代號說明'])))
         trial_text=bool(re.search(r'試塗|試覆塗',t))
+        # A user-selected PVF worksheet supplies resin scope, not proof of a trial.
+        # Never silently override explicit contradictory resin information.
+        if selected_pvf and not other and not evidence and (trial_text or trial_kind or cont):
+            evidence.append('指定PVF工作表')
+            identified.setdefault('指定PVF工作表',0); identified['指定PVF工作表']+=1
         is_scope=bool(evidence and not other and (trial_text or (trial_kind and (mark or fr or plain))))
         gap=None
         if active and pd.notna(r[DATE]) and pd.notna(active['last_date']) and pd.notna(r['_clock']) and pd.notna(active['last_clock']):
@@ -256,6 +262,7 @@ def parse_source(df, source_sheet='Sheet1'):
             active={'id':f'E{r["原始列號"]:06d}','date':r[DATE],'order':order,'pass':pno,'multi':multi,'primer':p,'top':top,'batches':set(front_batches),'evidence':set(evidence),'actual':actual,'changed':changed,'rows':[],'obs':{},'final':'','plain':'','flags':set(),'closed':False,'hard_closed':False,'last_date':r[DATE],'last_clock':r['_clock']}
             events.append(active)
             if cont: active['flags'].add('承接來源待確認')
+            if selected_pvf and evidence==['指定PVF工作表']: active['flags'].add('PVF依指定工作表，請核對')
             if ns and min(ns)>1: active['flags'].add('起始試塗次序待確認')
         else: active['flags'].add('自動合併，請核對')
         if handover: active['flags'].add('交接時間已另列，不計入試塗停機')
@@ -354,8 +361,17 @@ def parse_source(df, source_sheet='Sheet1'):
     return pd.DataFrame(result,columns=cols),pd.DataFrame(detail,columns=['事件編號','試塗序次','紀錄結果','結果判定方式','原始片段']),links,candidate_df,audit
 
 
+def ensure_outcome_columns(d):
+    # Older session/editor frames may predate V8. Missing is unknown, never NG/OK.
+    defaults={'最終試塗結果':UNKNOWN,'生產判定':UNKNOWN,'最終結果判定依據':'缺少欄位，待確認','採用試塗次序':np.nan}
+    missing=[c for c in defaults if c not in d.columns]
+    if missing:
+        d=d.copy()
+        for c in missing: d[c]=defaults[c]
+    return d
+
 def normalize_edits(d):
-    d=d.copy(); d[DATE]=d[DATE].map(parse_date)
+    d=ensure_outcome_columns(d).copy(); d[DATE]=d[DATE].map(parse_date)
     for c in ['試塗次數','已知至少次數',MIN]: d[c]=pd.to_numeric(d[c],errors='coerce')
     for c in ['試塗次數','已知至少次數']: d.loc[(d[c]<1)|(d[c]%1!=0),c]=np.nan
     d.loc[d[MIN]<0,MIN]=np.nan
@@ -366,6 +382,7 @@ def normalize_edits(d):
 
 
 def metrics(d):
+    d=ensure_outcome_columns(d)
     n=len(d); valid=d['試塗次數'].dropna(); first=d['首次試塗結果']; f=first.isin(['OK','NG','特採','特採待確認']); r=d['重複試塗'].isin(['是','否']); t=d[MIN].dropna(); order=d['訂單號碼'].fillna('').astype(str).str.strip(); pct=lambda x,y: 100*x/y if y else np.nan
     o={'訂單數':order[order.ne('')].nunique(),'試塗案件數':n,'試塗次數確認件數':len(valid),'首次結果確認件數':int(f.sum()),'重複試塗確認件數':int(r.sum()),'有效停機紀錄件數':len(t),'首次試塗合格率 (%)':pct(first.eq('OK').sum(),f.sum()),'重複試塗率 (%)':pct(d['重複試塗'].eq('是').sum(),r.sum())}
     final=d['最終試塗結果']; prod=d['生產判定']; final_valid=final.isin(['OK','NG','特採']); return_valid=prod.isin(['退料','推定退料','可投產','特採投產']); returns=prod.isin(['退料','推定退料']);
@@ -610,7 +627,7 @@ def main():
     st.set_page_config(page_title='43CP PVF 試塗分析',layout='wide',initial_sidebar_state='expanded')
     st.markdown("<style>[data-testid='stMainBlockContainer'], .main .block-container {max-width: 100%; padding-left: 2rem; padding-right: 2rem;}</style>", unsafe_allow_html=True)
     st.title('43CP PVF 試塗效率與塗料品質改善成效分析系統')
-    st.caption('分析範圍：43CP｜PVF 試塗專用；完整原始檔僅供內部辨識及批號比對。')
+    st.caption(f'{APP_VERSION}｜分析範圍：43CP PVF 試塗；僅讀取指定工作表，不跨表納入案件。')
     pages=['Task 1｜資料擷取與整理','Task 2｜試塗現況與趨勢分析','Task 3｜改善前後成效分析','Task 4｜塗料代碼別分析','Task 5｜異常原因分析','分析結果輸出']
     # V3: horizontal navigation in the main (right) workspace.
     # Keep the full page values and the existing session-state key unchanged.
@@ -627,15 +644,24 @@ def main():
     @st.cache_data(show_spinner=False)
     def sheets(b): return pd.ExcelFile(io.BytesIO(b)).sheet_names
     @st.cache_data(show_spinner=False)
-    def load(b,s):
-        df=pd.read_excel(io.BytesIO(b),sheet_name=s); return parse_source(df,s)
+    def load(b,s,selected_pvf,version):
+        df=pd.read_excel(io.BytesIO(b),sheet_name=s); return parse_source(df,s,selected_pvf=selected_pvf)
     try:
-        sheet=st.sidebar.selectbox('工作表',sheets(raw),key='sheet_'+fileid);
-        with st.spinner('讀取資料及擷取試塗紀錄…'): events,details,links,candidates,audit=load(raw,sheet)
+        sheet_names=sheets(raw)
+        default_sheet=next((i for i,n in enumerate(sheet_names) if 'PVF' in n.upper()),0)
+        sheet=st.sidebar.selectbox('分析工作表',sheet_names,index=default_sheet,key='sheet_'+fileid)
+        source_mode=st.sidebar.radio('PVF資料來源',['已整理PVF工作表','完整原始資料（自動辨識PVF）'],key='scope_'+fileid+'_'+sheet,help='已整理：以您指定的PVF表為範圍，不再要求每筆包含PVF或PNB。完整原始資料：依PVF、PNB、批號及關聯紀錄辨識。兩者皆需判定試塗事件。')
+        selected_pvf=source_mode=='已整理PVF工作表'
+        if selected_pvf:
+            st.sidebar.caption('請確認本表只含PVF相關資料，且保留承上頁等續筆。Excel隱藏/篩選列仍會被讀取，請將資料複製到獨立工作表。')
+            if not st.sidebar.checkbox('確認此工作表為已整理PVF資料',key='pvf_confirm_'+fileid+'_'+sheet):
+                st.info('請先確認左側所選工作表已整理為PVF資料，或切換完整原始資料模式。'); st.stop()
+        with st.spinner('讀取指定工作表及擷取試塗紀錄…'): events,details,links,candidates,audit=load(raw,sheet,selected_pvf,APP_VERSION)
     except Exception as ex: st.error(f'讀取失敗：{ex}'); st.stop()
     if events.empty: st.warning('未找到PVF試塗候選事件。請檢查欄位或原始備註。'); st.stop()
-    key='V8_'+fileid+'_'+sheet
-    if st.session_state.get('dataset_key')!=key:
+    key=APP_VERSION+'_'+fileid+'_'+sheet+'_'+str(selected_pvf)
+    existing=st.session_state.get('edited')
+    if st.session_state.get('dataset_key')!=key or not isinstance(existing,pd.DataFrame) or not set(events.columns).issubset(existing.columns):
         st.session_state['dataset_key']=key; st.session_state['edited']=events.copy(); st.session_state['editor_version']=0; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None)
     if page==pages[0]:
         st.header('Task 1｜資料擷取與整理')
@@ -643,7 +669,8 @@ def main():
             cs=st.columns(4)
             for c,(label,val) in zip(cs,[('PVF試塗案件數',len(events)),('PVF來源紀錄筆數',len(links)),('PVF自動合併紀錄筆數',max(0,len(links)-len(events))),('PVF待確認案件數',audit['PVF待確認案件數'])]): c.metric(label,fmt(val))
             st.caption("僅顯示PVF試塗案件及其來源紀錄；PVF其他待核對紀錄不計入統計。含覆塗、試製或特殊核准者仍須確認。")
-            st.warning('請上傳完整原始檔，不需事先篩選PVF/PNB。單次合理推定預設不納入次數KPI；合併及PASS變更需核對。交接時間另列，不計入試塗停機。')
+            st.info('分析工作表：'+sheet+'｜'+source_mode)
+            st.warning(('已整理模式不再依PVF/PNB字串刪除續筆；未放入本表的紀錄無法還原。' if selected_pvf else '完整原始資料模式依PVF、PNB、批號及關聯紀錄自動辨識。')+' 單次合理推定預設不納入次數KPI；合併及PASS變更需核對。交接時間另列，不計入試塗停機。')
             st.dataframe(pd.DataFrame([{'辨識方式':k,'筆數':v} for k,v in audit.items() if k.endswith('辨識筆數')]),hide_index=True)
             st.caption('僅統計PVF試塗來源紀錄；辨識方式可能重疊，不可直接相加。')
             edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
@@ -710,7 +737,7 @@ def main():
     compare_d=d[d['改善階段'].isin(phases)].copy(); figures={}
     scoped_links=links[links['事件編號'].isin(d['事件編號'])]
     scoped_used=scoped_links['PVF判定依據'].fillna('').str.split(' / ')
-    scoped_audit={'PVF試塗案件數':len(d),'PVF試塗來源紀錄筆數':len(scoped_links),'PVF自動合併紀錄筆數':max(0,len(scoped_links)-len(d)),'PVF待確認案件數':int(d['資料狀態'].ne('已確認').sum()),**{k+'辨識筆數':int(scoped_used.map(lambda x:k in x).sum()) for k in ['PVF關鍵字','PNB塗料代碼','塗料批號比對','關聯紀錄']}}
+    scoped_audit={'PVF試塗案件數':len(d),'PVF試塗來源紀錄筆數':len(scoped_links),'PVF自動合併紀錄筆數':max(0,len(scoped_links)-len(d)),'PVF待確認案件數':int(d['資料狀態'].ne('已確認').sum()),**{k+'辨識筆數':int(scoped_used.map(lambda x:k in x).sum()) for k in ['PVF關鍵字','PNB塗料代碼','塗料批號比對','關聯紀錄','指定PVF工作表']}}
     tables={'試塗案件':d,'試塗明細':details[details['事件編號'].isin(d['事件編號'])],'來源紀錄':scoped_links,'資料稽核':pd.DataFrame([scoped_audit])}
     available_types=set(d['訂單類型'])
     if chart_type not in available_types and available_types: chart_type=sorted(available_types)[0]
@@ -828,7 +855,7 @@ def main():
     if page!=pages[5]:
         return
     st.header('分析結果輸出')
-    settings=f'43CP；整體期間 {overall}；訂單類型 {order_type}；圖表訂單類型 {chart_type}；接受推定 {accept_inferred}；改善期間確認 {ready and valid}；'+('；'.join(f'{p}: {w}' for p,w in zip(phases,windows)) if ready and valid else '未確認改善日期')
+    settings=f'{APP_VERSION}；工作表 {sheet}；資料來源 {source_mode}；43CP；整體期間 {overall}；訂單類型 {order_type}；圖表訂單類型 {chart_type}；接受推定 {accept_inferred}；改善期間確認 {ready and valid}；'+('；'.join(f'{p}: {w}' for p,w in zip(phases,windows)) if ready and valid else '未確認改善日期')
     st.caption('Excel包含各Task完整統計表；Word包含主要表格及圖表，過長表格截取前35筆。圖表PNG可按各圖右上角相機圖示下載。')
     # Cache report per current filtered data/settings to avoid stale downloads.
     signature=hashlib.sha256((key+settings+d.to_json(date_format='iso',force_ascii=False)+str(field)+str(min_n)+str(focus)+str(period)+str(pass_sel)+str(only)+str(primer)+str(top)+str(orderq)).encode()).hexdigest()
