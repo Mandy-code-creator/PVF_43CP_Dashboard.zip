@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V20.0'
+APP_VERSION='V21.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -815,7 +815,7 @@ def word_bytes(tables,figures,settings):
         if any(f.name==name for f in font_manager.fontManager.ttflist): plt.rcParams['font.family']=name; break
     plt.rcParams['axes.unicode_minus']=False
     doc=Document(); style=doc.styles['Normal']; style.font.name='Arial'; style.font.size=Pt(9); style._element.get_or_add_rPr().rFonts.set(qn('w:eastAsia'),'Microsoft JhengHei')
-    doc.add_heading('43CP PVF 試塗效率與塗料品質改善成效分析',0); doc.add_paragraph(settings); doc.add_paragraph('以試塗事件為統計單位；多PASS與試塗次數分開。次數分布僅以已確認或合理推定次數之案件為分母；次數未確認另表、另圖，不影響其他有效指標；首次合格率與重複試塗率各用確認件數。最終合格率使用已確認OK、NG、特採；退料率使用已確認退料（含推定）或可投產案件，單純NG而未明退料者不納入。符合單次或再試次數合理推定條件者自動納入統計，保留推定依據；其餘未確認資料須核對。停機為紀錄時間，非純試塗時間。次數趨勢圖僅顯示有相應案件的期間，省略空白期間；柱高為案件數。日期比較不代表因果。異常分析涵蓋所有試塗次序；Pareto僅計可辨識次序之異常，同事件同次序同層同類去重；改善比較以該層可判定案件為分母，未知不等於無異常。')
+    doc.add_heading('43CP PVF 試塗效率與塗料品質改善成效分析',0); doc.add_paragraph(settings); doc.add_paragraph('以試塗事件為統計單位；多PASS與試塗次數分開。次數分布僅以已確認或合理推定次數之案件為分母；次數未確認另表、另圖，不影響其他有效指標；首次合格率與重複試塗率各用確認件數。最終合格率使用已確認OK、NG、特採；退料率使用已確認退料（含推定）或可投產案件，單純NG而未明退料者不納入。符合單次或再試次數合理推定條件者自動納入統計，保留推定依據；其餘未確認資料須核對。停機為紀錄時間，非純試塗時間。次數趨勢圖僅顯示有相應案件的期間，省略空白期間；柱高為案件數。日期比較不代表因果。Word固定頁寬，密集標籤如無法安全排版則省略；完整數值請查統計表或網頁互動圖。異常分析涵蓋所有試塗次序；Pareto僅計可辨識次序之異常，同事件同次序同層同類去重；改善比較以該層可判定案件為分母，未知不等於無異常。')
     for name,d in tables.items():
         if name.endswith('異常發生率稽核') or name=='停機時間最長TOP10' or name in ['試塗異常明細表','試塗案件','試塗次數已確認案件','試塗次數待確認案件','次數待確認明細','試塗案件完整稽核','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
         doc.add_heading(name,1)
@@ -832,10 +832,8 @@ def word_bytes(tables,figures,settings):
                 bar,line=traces; xx=np.arange(len(bar.x)); yy=np.asarray(bar.y,dtype=float)
                 ax.bar(xx,yy,color=list(bar.marker.color),width=.62,label=bar.name)
                 ax.plot(xx,np.asarray(line.y,dtype=float),marker='o',color='#d89038',label=line.name)
-                for i,(v,txt) in enumerate(zip(yy,bar.text)):
-                    ax.annotate(str(txt).replace('<br>','\n'),(i,v/2 if v>=15 else v),xytext=(0,0 if v>=15 else 3),textcoords='offset points',ha='center',va='center' if v>=15 else 'bottom',fontsize=7,color='white' if v>=15 else '#203344')
                 for i,v in enumerate(line.y): ax.annotate(f'{fmt(v)}%',(i,v),xytext=(0,-5 if v>=90 else 5),textcoords='offset points',ha='center',va='top' if v>=90 else 'bottom',fontsize=7,color='#b87525')
-                ax.set_xticks(xx,list(bar.x),rotation=35,ha='right',fontsize=8); ax.set_ylim(0,100); ax.set_yticks(np.arange(0,101,20),[f'{v}%' for v in range(0,101,20)]); ax.set_ylabel('異常占比／累積比例 (%)')
+                ax.set_xticks(xx,[f'{x}\n{fmt(v)}% ({int(n)}次)' for x,v,n in zip(bar.x,bar.y,bar.customdata)],rotation=40,ha='right',fontsize=8); ax.set_ylim(0,100); ax.set_yticks(np.arange(0,101,20),[f'{v}%' for v in range(0,101,20)]); ax.set_ylabel('異常占比／累積比例 (%)')
             elif typ=='box':
                 arrays=[np.asarray(t.y,dtype=float) for t in traces if len(t.y)]; labels=[t.name for t in traces if len(t.y)]; ax.boxplot(arrays,labels=labels,showmeans=True,showfliers=True)
             elif typ=='bar' and getattr(traces[0],'orientation',None)=='h':
@@ -849,7 +847,7 @@ def word_bytes(tables,figures,settings):
             elif typ=='scatter' and all(getattr(t,'mode',None) in ('markers','markers+text') for t in traces):
                 for t in traces:
                     ax.scatter(t.x,t.y,label=t.name); 
-                    for x,y,lab in zip(t.x,t.y,t.text if t.text is not None else ['']*len(t.x)): ax.annotate(str(lab),(x,y),fontsize=7)
+                    for x,y,lab in zip(t.x,t.y,t.text if t.text is not None else ['']*len(t.x)): ax.annotate(str(lab),(x,y),xytext=(0,7),textcoords='offset points',ha='center',fontsize=7)
                 ax.axhline(0,color='gray',lw=.8); ax.axvline(0,color='gray',lw=.8)
             else:
                 labels=list(fig.layout.xaxis.categoryarray) if fig.layout.xaxis.categoryarray else list(dict.fromkeys(str(x) for t in traces for x in t.x)); loc={x:i for i,x in enumerate(labels)}; bottom=np.zeros(len(labels)); stacked=getattr(fig.layout,'barmode',None)=='stack'
@@ -862,7 +860,7 @@ def word_bytes(tables,figures,settings):
                                 if pd.notna(yv) and (yv>0 or '首次試塗合格率期間比較' in name) and txt not in (None,''):
                                     tx=xv if stacked else xv+(j-(len(traces)-1)/2)*w
                                     ty=bottom[xv]+yv/2 if stacked else yv
-                                    ax.annotate(str(txt).replace('<br>','\n'),(tx,ty),fontsize=7,ha='center',va='center' if stacked else 'bottom')
+                                    ax.annotate(str(txt).replace('<br>','\n'),(tx,ty),xytext=(0,0 if stacked else 3),textcoords='offset points',fontsize=7,ha='center',va='center' if stacked else 'bottom')
                         if stacked: bottom[xx]+=np.nan_to_num(yy)
                     else:
                         target=ax
@@ -890,7 +888,7 @@ def word_bytes(tables,figures,settings):
                     ax.text((a+b)/2,1.01,phase,transform=ax.get_xaxis_transform(),ha='center',va='bottom',fontsize=8,color=color)
             ax.set_title(name,pad=22 if (fig.layout.meta or {}).get('phase_groups') else 8); ax.grid(axis='y',alpha=.2); 
             if len(traces)>1 and typ!='box': ax.legend(fontsize=7)
-            f.tight_layout(); b=io.BytesIO(); f.savefig(b,format='png',dpi=180,bbox_inches='tight'); plt.close(f); b.seek(0); doc.add_heading(name,2); doc.add_picture(b,width=Inches(6.3))
+            f.tight_layout(); reduce_export_label_overlap(f,ax); b=io.BytesIO(); f.savefig(b,format='png',dpi=180,bbox_inches='tight'); plt.close(f); b.seek(0); doc.add_heading(name,2); doc.add_picture(b,width=Inches(6.3))
         except Exception as ex: doc.add_paragraph(f'{name}：圖表輸出失敗（{type(ex).__name__}），請由網頁下載。')
     out=io.BytesIO(); doc.save(out); return out.getvalue()
 
@@ -903,61 +901,140 @@ def add_word_table(doc,d):
 
 
 
-def style_chart(name, fig):
-    """Shared large-format chart styling; does not change KPI data or axes ranges."""
-    font='Microsoft JhengHei, Noto Sans CJK TC, PingFang TC, Arial, sans-serif'
-    traces=list(fig.data)
-    categories=[]
+def _scatter_labels(fig, width, height):
+    """Place paint-code labels in free pixel rectangles; retain every code in hover."""
+    import html
+    traces=[t for t in fig.data if t.type=='scatter' and 'text' in (t.mode or '')]
+    points=[]
     for t in traces:
-        xs=getattr(t,'x',None)
-        if xs is not None:
-            categories.extend(str(x) for x in xs if isinstance(x,str))
-    ncat=len(set(categories))
-    long_labels=max((len(x) for x in categories),default=0)>12
-    rotate=ncat>12 or (ncat>6 and long_labels)
-    date_ticks=len(fig.layout.xaxis.ticktext or ()) if fig.layout.xaxis.type=='date' else 0
-    rotate=rotate or date_ticks>12
-    tick_angle=-90 if date_ticks>24 else (-40 if rotate else 0)
-    legend_rows=max(1,(len(traces)+2)//3)
-    fig.update_layout(
-        title=dict(text=name,font=dict(size=24),x=0.02,xanchor='left'),
-        template='plotly_white',colorway=COLORS,autosize=True,
-        height=700 if rotate else 640,
-        font=dict(family=font,size=16,color='#203344'),
-        margin=dict(l=75,r=85,t=85,b=165 if date_ticks>24 else (145 if rotate else 105+24*(legend_rows-1))),
-        legend=dict(orientation='h',x=0.5,xanchor='center',y=1.02,yanchor='bottom',font=dict(size=15)),
-        paper_bgcolor='#ffffff',plot_bgcolor='#ffffff',
-        hoverlabel=dict(font=dict(size=16,family=font)),
-        uniformtext=dict(minsize=13,mode='hide'))
-    # Reserve space for the legend above the plotting area, below the title.
-    fig.update_layout(margin_t=125+22*(legend_rows-1))
-    fig.update_xaxes(showline=True,mirror=True,linecolor='#8996a3',linewidth=1,
-                     tickfont=dict(size=15),title_font=dict(size=18),automargin=True,
-                     tickangle=tick_angle)
-    fig.update_yaxes(showline=True,linecolor='#8996a3',linewidth=1,
-                     tickfont=dict(size=15),title_font=dict(size=18),automargin=True,
-                     gridcolor='#e4e9ee')
+        for x,y,lab in zip(t.x,t.y,t.text):
+            if pd.notna(x) and pd.notna(y): points.append((float(x),float(y),str(lab)))
+    if not points: return 0
+    xs,ys,_=zip(*points)
+    def bounds(v):
+        lo=min(0,min(v)); hi=max(0,max(v)); span=max(hi-lo,1)
+        return lo-span*.17,hi+span*.17
+    xr,yr=bounds(xs),bounds(ys)
+    fig.update_xaxes(range=xr); fig.update_yaxes(range=yr)
+    margin=fig.layout.margin; w=width-margin.l-margin.r; h=height-margin.t-margin.b
+    def pixel(x,y): return ((x-xr[0])/(xr[1]-xr[0])*w,(y-yr[0])/(yr[1]-yr[0])*h)
+    pp=[pixel(x,y) for x,y,_ in points]
+    occupied=[(x-8,y-8,x+8,y+8) for x,y in pp]
+    def overlaps(a,b): return a[0]<b[2] and a[2]>b[0] and a[1]<b[3] and a[3]>b[1]
+    hidden=0
+    for (x,y,lab),(px,py) in zip(points,pp):
+        tw=max(48,len(lab)*8.5+12); th=23; chosen=None
+        for distance in [15,35,60,95,135,185]:
+            for dx,dy in [(0,distance),(0,-distance),(tw/2+distance,0),(-tw/2-distance,0),(tw/2+distance,distance),(-tw/2-distance,distance),(tw/2+distance,-distance),(-tw/2-distance,-distance)]:
+                a=(px+dx-tw/2,py+dy-th/2,px+dx+tw/2,py+dy+th/2)
+                if a[0]>=3 and a[1]>=3 and a[2]<=w-3 and a[3]<=h-3 and not any(overlaps(a,b) for b in occupied):
+                    chosen=(dx,dy,a); break
+            if chosen: break
+        if chosen:
+            dx,dy,a=chosen; occupied.append(a)
+            fig.add_annotation(x=x,y=y,text=html.escape(lab),showarrow=True,arrowhead=0,arrowwidth=.7,arrowcolor='#82909c',ax=dx,ay=-dy,font=dict(size=13,color='#203344'),bgcolor='rgba(255,255,255,.93)',borderpad=1)
+        else: hidden+=1
+    for t in traces:
+        t.update(mode='markers',hovertemplate='塗料代碼：%{text}<br>首次合格率變化：%{x:.2f} pp<br>平均停機改善率：%{y:.2f}%<extra></extra>')
+    return hidden
+
+
+def style_chart(name, fig):
+    """Reserve physical space per category; never force text into narrow bars."""
+    font='Microsoft JhengHei, Noto Sans CJK TC, PingFang TC, Arial, sans-serif'
+    traces=list(fig.data); bars=[t for t in traces if t.type=='bar']
+    horizontal=bool(bars and bars[0].orientation=='h')
+    pareto=bool((fig.layout.meta or {}).get('pareto_percent'))
+    categories=list(dict.fromkeys(str(x) for t in traces for x in (t.x if t.x is not None else []) if isinstance(x,str)))
+    ncat=len(categories); nbar=max(1,len(bars)); stack=fig.layout.barmode=='stack'
+    grouped_bars=bool(bars and not horizontal and not stack and not pareto)
+    phases=(fig.layout.meta or {}).get('phase_groups',[])
+    angle=-45 if ncat>10 or max((len(x) for x in categories),default=0)>12 else 0
+    top=180 if phases else 125; bottom=155 if angle else 100
+    width=1100; height=700; left=90; right=65
+    if bars and not horizontal:
+        # Grouped bars need enough width for every label, including two-line rate/count labels.
+        slot=max(130, nbar*62+26) if grouped_bars else (155 if pareto else 125)
+        width=max(width,left+right+ncat*slot)
+    if horizontal:
+        height=max(640,135*len(bars[0].y)+245); left=240; right=75; width=max(width,1180)
+    if pareto: bottom=190; angle=0
+    fig.update_layout(title=dict(text=name,font=dict(size=24),x=.02,xanchor='left'),template='plotly_white',colorway=COLORS,autosize=False,width=width,height=height,font=dict(family=font,size=16,color='#203344'),margin=dict(l=left,r=right,t=top,b=bottom),legend=dict(orientation='h',x=0,xanchor='left',y=1.13 if phases else 1.04,yanchor='bottom',font=dict(size=14)),paper_bgcolor='#fff',plot_bgcolor='#fff',hoverlabel=dict(font=dict(size=15,family=font)),uniformtext=dict(minsize=11,mode='hide'))
+    fig.update_xaxes(showline=True,mirror=True,linecolor='#8996a3',linewidth=1,tickfont=dict(size=14),title_font=dict(size=16),automargin=True,tickangle=0 if horizontal else angle)
+    fig.update_yaxes(showline=True,linecolor='#8996a3',linewidth=1,tickfont=dict(size=14),title_font=dict(size=16),automargin=True,gridcolor='#e4e9ee',tickangle=0)
     for t in traces:
         if t.type=='bar':
-            t.update(textfont=dict(size=16),insidetextanchor='middle')
+            t.update(textfont=dict(size=13),insidetextanchor='middle',textangle=0,cliponaxis=False)
+            if grouped_bars: t.update(textposition='outside',outsidetextfont=dict(size=13,color='#203344'))
         elif t.type=='scatter':
-            if 'lines' in (t.mode or ''): t.update(line=dict(width=3),marker=dict(size=9))
-            if 'text' in (t.mode or ''): t.update(textfont=dict(size=15),marker=dict(size=12),cliponaxis=False)
-        elif t.type=='box':
-            t.update(line=dict(width=2),marker=dict(size=8,opacity=.7))
-    if '試塗次數分布趨勢' in name or '試塗次數待確認案件趨勢' in name:
-        fig.update_layout(uniformtext=dict(minsize=10,mode='show'))
-        fig.update_traces(textangle=0,selector=dict(type='bar'))
-    if getattr(fig.layout,'meta',None) and 'phase_groups' in fig.layout.meta:
-        fig.update_layout(legend_y=1.13,margin_t=180)
-    if '停機時間期間比較' in name or '首次試塗合格率期間比較' in name:
-        fig.update_layout(uniformtext=dict(minsize=10,mode='show'))
-    if (fig.layout.meta or {}).get('pareto_percent'):
-        fig.update_layout(uniformtext=dict(minsize=10,mode='hide')); fig.update_traces(textfont=dict(size=13),selector=dict(type='bar')); fig.update_traces(textfont=dict(size=13),selector=dict(type='scatter'))
-    if traces and traces[0].type=='bar' and getattr(traces[0],'orientation',None)=='h':
-        fig.update_layout(height=max(450,110*len(traces[0].y)+220),margin=dict(l=175,r=145,t=125,b=85),uniformtext=dict(minsize=11,mode='show'))
-        fig.update_xaxes(tickangle=0); fig.update_yaxes(tickangle=0)
+            if 'lines' in (t.mode or ''): t.update(line=dict(width=2.5),marker=dict(size=8))
+        elif t.type=='box': t.update(line=dict(width=2),marker=dict(size=8,opacity=.7))
+    if grouped_bars:
+        # Do not rely on Plotly's automatic inside/outside text resizing.
+        # Extra vertical headroom accommodates two-line text at the highest bar.
+        fig.update_layout(bargap=.26,bargroupgap=.15)
+        yr=fig.layout.yaxis.range
+        if yr and yr[1] is not None:
+            vals=[float(v) for t in bars for v in t.y if pd.notna(v)]
+            if vals: fig.update_yaxes(range=[yr[0],max(float(yr[1]),max(vals)*1.22+1)])
+    if horizontal:
+        fig.update_layout(bargap=.25,bargroupgap=.14)
+        for t in bars:
+            t.update(textposition=['none' if pd.isna(v) else ('inside' if float(v)>=72 else 'outside') for v in t.x],textfont=dict(size=13),insidetextfont=dict(size=13,color='white'),outsidetextfont=dict(size=13,color='#203344'))
+    if pareto and len(traces)>=2:
+        bar,line=traces[:2]
+        # Put bar count/share on its own axis-label line. The cumulative labels
+        # occupy the plot only; this also resolves the unavoidable first-point collision.
+        ticktext=[f'{str(x).replace("－","<br>",1)}<br>{fmt(v)}%（{int(n)}次）' for x,v,n in zip(bar.x,bar.y,bar.customdata)]
+        fig.update_xaxes(tickmode='array',tickvals=list(bar.x),ticktext=ticktext,tickangle=0)
+        bar.update(textposition='none')
+        line.update(textfont=dict(size=13,color='#a76320'),textposition=['bottom center' if v>=90 else 'top center' for v in line.y])
+        fig.update_yaxes(range=[0,100])
+    if fig.layout.yaxis.ticksuffix=='%' and fig.layout.yaxis.tickvals:
+        fig.update_yaxes(ticktext=[f'{fmt(v)}%' for v in fig.layout.yaxis.tickvals])
+    if fig.layout.xaxis.ticksuffix=='%' and fig.layout.xaxis.tickvals:
+        fig.update_xaxes(ticktext=[f'{fmt(v)}%' for v in fig.layout.xaxis.tickvals])
+    hidden=0
+    if traces and not bars and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
+        hidden=_scatter_labels(fig,width,height)
+    meta=dict(fig.layout.meta or {}); meta.update(min_chart_width=width,hidden_scatter_labels=hidden); fig.update_layout(meta=meta)
     return fig
+
+
+def chart_html(fig, name):
+    """Self-contained scrollable Plotly HTML. Never compress a dense chart to the viewport."""
+    import html
+    width=int(fig.layout.width or 1100); height=int(fig.layout.height or 700)
+    config={'toImageButtonOptions':{'format':'png','filename':name,'scale':2},'displaylogo':False,'responsive':False}
+    body=fig.to_html(full_html=False,include_plotlyjs=True,config=config,div_id='pvf_chart')
+    # The drawing canvas may expand on a wide desktop but must never shrink below
+    # the calculated label-safe width. Image export uses the actual canvas dimensions.
+    script="""<script>(function(){const gd=document.getElementById('pvf_chart'); const host=document.getElementById('pvf_scroll');
+    function resize(){if(!gd||!gd._fullLayout)return; const w=Math.max(MINWIDTH,host.clientWidth-4); if(Math.abs(gd._fullLayout.width-w)>2)Plotly.relayout(gd,{width:w});}
+    if(window.ResizeObserver)new ResizeObserver(resize).observe(host); window.addEventListener('load',resize); resize();})();</script>""".replace('MINWIDTH',str(width))
+    return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>'+html.escape(name)+'</title><style>html,body{margin:0;background:#fff;}#pvf_scroll{width:100%;overflow-x:auto;overflow-y:hidden;padding-bottom:12px;box-sizing:border-box;} .plotly-graph-div{flex:none;}</style></head><body><div id="pvf_scroll">'+body+'</div>'+script+'</body></html>'
+
+
+def reduce_export_label_overlap(fig, ax):
+    """Final renderer check for Word/PNG: move colliding labels or omit them, never alter data."""
+    from matplotlib.text import Annotation
+    fig.canvas.draw(); renderer=fig.canvas.get_renderer(); occupied=[]
+    # Phase headers remain fixed; data labels may move within the plotting area.
+    for t in ax.texts:
+        if not isinstance(t,Annotation) and t.get_text():
+            occupied.append(t.get_window_extent(renderer).expanded(1.05,1.1))
+    bounds=ax.get_window_extent(renderer)
+    for t in ax.texts:
+        if not isinstance(t,Annotation) or not t.get_text(): continue
+        original=t.get_position(); isoffset=t.anncoords=='offset points'; found=False
+        for dx,dy in [(0,0),(0,10),(0,-10),(12,0),(-12,0),(12,12),(-12,12),(0,23),(0,-23)]:
+            if not isoffset and (dx or dy): continue
+            t.set_position((original[0]+dx,original[1]+dy))
+            box=t.get_window_extent(renderer).expanded(1.04,1.08)
+            if box.x0>=bounds.x0-3 and box.x1<=bounds.x1+3 and box.y0>=bounds.y0-4 and box.y1<=bounds.y1+12 and not any(box.overlaps(b) for b in occupied):
+                occupied.append(box); found=True; break
+        if not found: t.set_visible(False)
+
 
 def manual_date(text):
     """Strict, unambiguous manual date input; blank is not an error."""
@@ -997,7 +1074,7 @@ def mark_trend_phases(fig, bins, labels, phases):
         color=palette[phase]
         fig.add_shape(type='rect',xref='x',yref='paper',x0=a-.5,x1=b+.5,y0=0,y1=1,fillcolor=color,opacity=.075,line_width=0,layer='below')
         if j: fig.add_shape(type='line',xref='x',yref='paper',x0=a-.5,x1=a-.5,y0=0,y1=1,line=dict(color='#64748b',dash='dash',width=1.8))
-        fig.add_annotation(x=(a+b)/2,y=1.035,xref='x',yref='paper',text=phase,showarrow=False,font=dict(size=14,color=color),yanchor='bottom',bgcolor='rgba(255,255,255,.85)')
+        fig.add_annotation(x=a-.43,y=1.035,xanchor='left',xref='x',yref='paper',text=phase,showarrow=False,font=dict(size=14,color=color),yanchor='bottom',bgcolor='rgba(255,255,255,.85)')
     fig.update_layout(meta={'phase_groups':groups,'phase_colors':palette})
 
 
@@ -1037,17 +1114,14 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
     else: f4.update_yaxes(range=[0,max(1.5,float(unknown['次數未確認案件數'].max())*1.25)])
     # Grouped bars show the actual numerator/denominator, including explicit 0%; absent results stay blank.
     types=[(t,c) for t,c in [(NORMAL,'#347cbd'),(MULTI,'#d6923d')] if t in set(monthly['訂單類型'])]
-    rx=[lab for lab in labels if any(pd.notna(series(t).loc[lab,'試塗案件數']) for t,_ in types)]
+    rx=[lab for lab in labels if any(pd.notna(series(t).loc[lab,RATES[0]]) and series(t).loc[lab,'首次結果確認件數']>0 for t,_ in types)]
     for typ,color in types:
         a=series(typ).reindex(rx); y=a[RATES[0]]; n=a['首次結果確認件數']; ok=(y*n/100).round()
         text=[]; pos=[]
         for v,k,q in zip(y,ok,n):
             if pd.notna(v) and pd.notna(q) and q>0 and pd.notna(k):
-                if float(k)<=0:
-                    text.append(''); pos.append('none')
-                else:
-                    text.append(f'{fmt(v)}%<br>{int(k)}/{int(q)}')
-                    pos.append('inside' if float(v)>=18 else 'outside')
+                text.append(f'{fmt(v)}%<br>({int(k)}/{int(q)})')
+                pos.append('outside')
             else:
                 text.append(''); pos.append('none')
         f2.add_bar(x=rx,y=y,name=typ,marker_color=color,text=text,textposition=pos,textangle=0,cliponaxis=False,insidetextanchor='middle',textfont=dict(size=11),customdata=np.column_stack([ok,n]),hovertemplate='首次合格率：%{y:.2f}%<br>首次OK：%{customdata[0]:.0f}件<br>首次結果確認件數：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
@@ -1234,10 +1308,12 @@ def main():
     def show_fig(name,fig):
         figures[name]=style_chart(name,fig)
         if not render: return
-        st.plotly_chart(fig,use_container_width=True,config={
-            'toImageButtonOptions':{'format':'png','filename':name,'width':1600,'height':950,'scale':2},
-            'displaylogo':False,'responsive':True})
-        st.download_button('下載互動圖表 HTML',fig.to_html(include_plotlyjs=True),file_name=name+'.html',key='html_'+name)
+        from streamlit.components.v1 import html as component_html
+        html_doc=chart_html(fig,name)
+        component_html(html_doc,height=int(fig.layout.height)+24,scrolling=False)
+        if int(fig.layout.width)>1200: st.caption('圖表可左右捲動；維持欄距及標籤字級，避免重疊。')
+        if (fig.layout.meta or {}).get('hidden_scatter_labels',0): st.caption('密集點位的部分代碼改由滑鼠提示及上方統計表查看。')
+        st.download_button('下載互動圖表 HTML',html_doc,file_name=name+'.html',key='html_'+name)
     def bar(df,x,ys,stack=False):
         fig=go.Figure();
         for y in ys: fig.add_bar(x=df[x],y=df[y],name=y,text=df[y].map(fmt),textposition='auto')
