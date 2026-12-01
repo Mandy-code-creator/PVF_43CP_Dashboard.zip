@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V14.0'
+APP_VERSION='V15.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -177,7 +177,7 @@ BATCH=re.compile(r'(?<![A-Z0-9])(?:N\d{3}[-－][A-Z0-9]{2,8}|[A-Z]\d{8,12})(?![A
 STOP=re.compile(r'暫時退料|退料暫|退料[。.,， ]*(?:$|擇日)|暫緩投產|暫不投產|退料換色|退料結束|試塗結束|PVF製程結束|正式生產')
 CHANGE=re.compile(r'換[一二三四五六七八九十\d]*料|換色|更換顏色|清洗漆盤|製程結束')
 RETRY=re.compile(r'再試(?:塗|一次)|再試一次|重新試塗|再取板|重試')
-BUCKETS=['1次','2次','3次','≥4次','次數未確認']
+BUCKETS=['1次','2次','3次','≥4次']
 
 def batch_ids(t):
     # Only batch-like tokens in a labelled batch context (or standalone N-series batch).
@@ -408,8 +408,12 @@ EVENT_MAIN_COLUMNS=['事件編號',DATE,'訂單號碼','訂單類型','PASS類�
 def event_main_view(d):
     return d[[c for c in EVENT_MAIN_COLUMNS+['改善階段'] if c in d.columns]].copy()
 
+def unknown_count_view(d):
+    cols=[*EVENT_MAIN_COLUMNS,'已知至少次數','次數判定依據','原始列號',REMARK]
+    return d.loc[d['試塗次數'].isna(),[c for c in cols if c in d.columns]].sort_values(DATE).copy()
+
 def event_export_tables(d):
-    return {'試塗案件':event_main_view(d),'試塗案件完整稽核':d.copy()}
+    return {'試塗次數已確認案件':event_main_view(d[d['試塗次數'].notna()]),'試塗次數待確認案件':unknown_count_view(d),'試塗案件完整稽核':d.copy()}
 
 def ensure_outcome_columns(d):
     # Older session/editor frames may predate V8. Missing is unknown, never NG/OK.
@@ -437,7 +441,7 @@ def metrics(d):
     o={'訂單數':order[order.ne('')].nunique(),'試塗案件數':n,'試塗次數確認件數':len(valid),'首次結果確認件數':int(f.sum()),'重複試塗確認件數':int(r.sum()),'有效停機紀錄件數':len(t),'首次試塗合格率 (%)':pct(first.eq('OK').sum(),f.sum()),'重複試塗率 (%)':pct(d['重複試塗'].eq('是').sum(),r.sum())}
     final=d['最終試塗結果']; prod=d['生產判定']; final_valid=final.isin(['OK','NG','特採']); return_valid=prod.isin(['退料','推定退料','可投產','特採投產']); returns=prod.isin(['退料','推定退料']);
     o.update({'最終結果確認件數':int(final_valid.sum()),'退料判定確認件數':int(return_valid.sum()),'明示退料件數':int(prod.eq('退料').sum()),'推定退料件數':int(prod.eq('推定退料').sum()),'試塗最終合格率 (%)':pct(final.eq('OK').sum(),final_valid.sum()),'試塗退料率 (%)':pct(returns.sum(),return_valid.sum())})
-    for label,mask in [('1次',valid.eq(1)),('2次',valid.eq(2)),('3次',valid.eq(3)),('≥4次',valid.ge(4))]: o[label+'案件數']=int(mask.sum()); o[label+'比例 (%)']=pct(mask.sum(),n)
+    for label,mask in [('1次',valid.eq(1)),('2次',valid.eq(2)),('3次',valid.eq(3)),('≥4次',valid.ge(4))]: o[label+'案件數']=int(mask.sum()); o[label+'比例 (%)']=pct(mask.sum(),len(valid))
     o['次數未確認案件數']=n-len(valid); o['次數未確認比例 (%)']=pct(n-len(valid),n)
     o.update({'總停機時間 (hr)':t.sum()/60 if len(t) else np.nan,'平均停機時間 (min)':t.mean(),'停機時間中位數 (min)':t.median(),'最長停機時間 (min)':t.max(),'待確認案件數':int(d['資料狀態'].ne('已確認').sum()),'特採待核對案件數':int(first.isin(['特採','特採待確認']).sum())}); return o
 
@@ -527,9 +531,9 @@ def word_bytes(tables,figures,settings):
         if any(f.name==name for f in font_manager.fontManager.ttflist): plt.rcParams['font.family']=name; break
     plt.rcParams['axes.unicode_minus']=False
     doc=Document(); style=doc.styles['Normal']; style.font.name='Arial'; style.font.size=Pt(9); style._element.get_or_add_rPr().rFonts.set(qn('w:eastAsia'),'Microsoft JhengHei')
-    doc.add_heading('43CP PVF 試塗效率與塗料品質改善成效分析',0); doc.add_paragraph(settings); doc.add_paragraph('以試塗事件為統計單位；多PASS與試塗次數分開。次數分布以全部案件為分母（含次數未確認）；首次合格率與重複試塗率各用確認件數。最終合格率使用已確認OK、NG、特採；退料率使用已確認退料（含推定）或可投產案件，單純NG而未明退料者不納入。符合單次合理推定條件者自動納入統計，保留推定依據；其餘未確認資料須核對。停機為紀錄時間，非純試塗時間。日期比較不代表因果。')
+    doc.add_heading('43CP PVF 試塗效率與塗料品質改善成效分析',0); doc.add_paragraph(settings); doc.add_paragraph('以試塗事件為統計單位；多PASS與試塗次數分開。次數分布僅以已確認或合理推定次數之案件為分母；次數未確認另表、另圖，不影響其他有效指標；首次合格率與重複試塗率各用確認件數。最終合格率使用已確認OK、NG、特採；退料率使用已確認退料（含推定）或可投產案件，單純NG而未明退料者不納入。符合單次合理推定條件者自動納入統計，保留推定依據；其餘未確認資料須核對。停機為紀錄時間，非純試塗時間。次數趨勢圖僅顯示有相應案件的期間，省略空白期間；柱高為案件數。日期比較不代表因果。')
     for name,d in tables.items():
-        if name in ['試塗案件','試塗案件完整稽核','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
+        if name in ['試塗案件','試塗次數已確認案件','試塗次數待確認案件','次數待確認明細','試塗案件完整稽核','試塗明細','來源紀錄','其他候選','PVF待核對試塗紀錄','原始資料','資料稽核','訂單批號追溯'] or d.empty: continue
         doc.add_heading(name,1)
         if len(d.columns)>10:
             # Wide tables are transposed in chunks, or split into readable column blocks.
@@ -553,6 +557,12 @@ def word_bytes(tables,figures,settings):
                     xx=np.array([loc[str(x)] for x in t.x]); yy=np.array([float(y) if y is not None else np.nan for y in t.y]);
                     if t.type=='bar':
                         w=.7/max(1,len(traces)); ax.bar(xx if stacked else xx+(j-(len(traces)-1)/2)*w,yy,width=.7 if stacked else w,bottom=bottom[xx] if stacked else None,label=t.name,color=getattr(t.marker,'color',None) or COLORS[j%len(COLORS)]); 
+                        if t.text is not None:
+                            for k,(xv,yv,txt) in enumerate(zip(xx,yy,t.text)):
+                                if pd.notna(yv) and yv>0 and txt not in (None,''):
+                                    tx=xv if stacked else xv+(j-(len(traces)-1)/2)*w
+                                    ty=bottom[xv]+yv/2 if stacked else yv
+                                    ax.annotate(str(txt).replace('<br>','\n'),(tx,ty),fontsize=7,ha='center',va='center' if stacked else 'bottom')
                         if stacked: bottom[xx]+=np.nan_to_num(yy)
                     else:
                         target=ax
@@ -629,6 +639,9 @@ def style_chart(name, fig):
             if 'text' in (t.mode or ''): t.update(textfont=dict(size=15),marker=dict(size=12),cliponaxis=False)
         elif t.type=='box':
             t.update(line=dict(width=2),marker=dict(size=8,opacity=.7))
+    if '試塗次數分布趨勢' in name or '試塗次數待確認案件趨勢' in name:
+        fig.update_layout(uniformtext=dict(minsize=10,mode='show'))
+        fig.update_traces(textangle=0,selector=dict(type='bar'))
     return fig
 
 def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
@@ -647,11 +660,44 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
         return monthly[monthly['訂單類型'].eq(typ)].set_index('期間').reindex(labels)
     if chart_type not in set(monthly['訂單類型']): chart_type=monthly['訂單類型'].iloc[0]
     g=series(chart_type); f1=go.Figure(); f2=go.Figure(); f3=go.Figure()
-    palette=['#318b72','#6395c6','#e3ab52','#cf6a60','#a1a1aa']
+    palette=['#318b72','#6395c6','#e3ab52','#cf6a60']
+    # A compact categorical axis makes small monthly counts legible; only active periods are shown.
+    def period_label(p):
+        return p.replace('-','/') if period=='月' else p
+    known=g[g['試塗次數確認件數'].fillna(0).gt(0)]
+    kx=[period_label(p) for p in known.index]
     for name,color in zip(BUCKETS,palette):
-        y=g[name+'比例 (%)']; counts=g[name+'案件數']; n=g['試塗案件數']
-        f1.add_bar(x=x,y=y,name=name,marker_color=color,text=[f'{int(c)}件<br>{v:.1f}%' if pd.notna(v) and v>=8 else '' for v,c in zip(y,counts)],textposition='inside',customdata=np.column_stack([counts,n]),hovertemplate='%{y:.2f}%<br>案件數：%{customdata[0]:.0f}<br>全部試塗案件數：%{customdata[1]:.0f}<extra>%{fullData.name}</extra>')
-    f1.update_layout(barmode='stack'); f1.update_yaxes(range=[0,100],ticksuffix='%',title='試塗次數比例')
+        counts=known[name+'案件數']; pct=known[name+'比例 (%)']; n=known['試塗次數確認件數']
+        f1.add_bar(x=kx,y=counts,name=name,marker_color=color,
+            text=[f'{int(c)}件' if c>0 else '' for c in counts],textposition='inside',textangle=0,
+            textfont=dict(color='#203344' if name=='3次' else '#ffffff'),
+            customdata=np.column_stack([pct,n]),hovertemplate='案件數：%{y:.0f}件<br>比例：%{customdata[0]:.2f}%<br>次數已確認案件：%{customdata[1]:.0f}件<extra>%{fullData.name}</extra>')
+    f1.update_layout(barmode='stack',bargap=.23)
+    f1.update_xaxes(type='category',categoryorder='array',categoryarray=kx,title='統計月份（僅有已確認案件）' if period=='月' else '統計期間（僅有已確認案件）')
+    f1.update_yaxes(title='試塗案件數 (件)',rangemode='tozero',dtick=1 if known.empty or known['試塗次數確認件數'].max()<=15 else None)
+    if known.empty: f1.add_annotation(text='所選範圍無已確認試塗次數',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
+    else:
+        f1.update_yaxes(range=[0,max(1,float(known['試塗次數確認件數'].max())*1.18)])
+        for label,n in zip(kx,known['試塗次數確認件數']):
+            f1.add_annotation(x=label,y=n,text=f'共{int(n)}件',showarrow=False,yshift=13,font=dict(size=13,color='#203344'))
+    unknown=g[g['次數未確認案件數'].fillna(0).gt(0)]
+    ux=[period_label(p) for p in unknown.index]
+    f4=go.Figure(go.Bar(x=ux,y=unknown['次數未確認案件數'],name='次數待確認',marker_color='#9a9da6',
+        text=[f'{int(n)}件' for n in unknown['次數未確認案件數']],textposition='outside',textangle=0,cliponaxis=False,
+        customdata=np.column_stack([unknown['試塗案件數'],unknown['次數未確認比例 (%)']]),
+        hovertemplate='待確認：%{y:.0f}件<br>全部案件：%{customdata[0]:.0f}件<br>待確認比例：%{customdata[1]:.2f}%<extra></extra>'))
+    f4.update_xaxes(type='category',categoryorder='array',categoryarray=ux,title='統計月份（僅有待確認案件）' if period=='月' else '統計期間（僅有待確認案件）')
+    f4.update_yaxes(title='待確認案件數 (件)',rangemode='tozero',dtick=1)
+    if unknown.empty: f4.add_annotation(text='無待確認試塗次數案件',xref='paper',yref='paper',x=.5,y=.5,showarrow=False)
+    else: f4.update_yaxes(range=[0,max(1.5,float(unknown['次數未確認案件數'].max())*1.25)])
+    # Mark phase on compact count charts only if the whole selected period lies within a phase.
+    for fig,idx in [(f1,known.index),(f4,unknown.index)]:
+        for j,lab in enumerate(idx):
+            p=pd.Period(lab,freq=freq); a=max(p.start_time,pd.Timestamp(overall[0])); b=min(p.end_time.normalize(),pd.Timestamp(overall[1]))
+            for i,(phase,w) in enumerate(zip(phases,windows)):
+                if pd.Timestamp(w[0])<=a and b<=pd.Timestamp(w[1]):
+                    fig.add_shape(type='rect',xref='x',yref='paper',x0=j-.5,x1=j+.5,y0=0,y1=1,fillcolor=COLORS[i%len(COLORS)],opacity=.07,line_width=0,layer='below')
+                    break
     for typ,color in [(NORMAL,'#347cbd'),(MULTI,'#d6923d')]:
         if typ not in set(monthly['訂單類型']): continue
         a=series(typ); y=a[RATES[0]]; n=a['首次結果確認件數']
@@ -660,7 +706,7 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
     for col,color,mode,dash,symbol in zip(TIME,['#347cbd','#31917b','#c66b4d'],['lines+markers','lines+markers','markers'],['solid','dash','solid'],['circle','circle','diamond']):
         f3.add_scatter(x=x,y=g[col],name=col,mode=mode,connectgaps=False,line=dict(color=color,dash=dash),marker=dict(color=color,symbol=symbol,size=11),customdata=g['有效停機紀錄件數'],hovertemplate='%{y:.2f} min<br>有效停機紀錄件數：%{customdata:.0f}<extra>%{fullData.name}</extra>')
     f3.update_yaxes(title='停機時間 (min)',rangemode='tozero')
-    for f in [f1,f2,f3]:
+    for f in [f2,f3]:
         # Date axes preserve empty periods and mark actual phase boundaries.
         step=1 if period=='月' else max(1,int(np.ceil(len(x)/18)))
         ticklabels=[p.strftime('%Y/%m') for p in periods] if period=='月' else labels
@@ -672,7 +718,7 @@ def trend_figures(d, overall, period, chart_type, phases=(), windows=()):
             f.add_vrect(x0=start,x1=end,fillcolor=COLORS[i%len(COLORS)],opacity=.07,line_width=0,layer='below')
             f.add_shape(type='line',x0=start,x1=start,y0=0,y1=1,xref='x',yref='paper',line=dict(color=COLORS[i%len(COLORS)],dash='dot',width=1.5))
             f.add_annotation(x=start+(end-start)/2,y=1,xref='x',yref='paper',text=phase,showarrow=False,yanchor='top',font=dict(size=12,color=COLORS[i%len(COLORS)]))
-    return monthly,{chart_type+' 試塗次數分布趨勢':f1,'首次試塗合格率趨勢':f2,chart_type+' 試塗停機時間趨勢':f3}
+    return monthly,{chart_type+' 試塗次數分布趨勢':f1,'首次試塗合格率趨勢':f2,chart_type+' 試塗停機時間趨勢':f3,chart_type+' 試塗次數待確認案件趨勢':f4}
 
 
 def choose_source_sheet(b):
@@ -741,20 +787,27 @@ def main():
         edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
         statuses=['OK','NG','特採','特採待確認',UNKNOWN]
         cfg={'事件編號':st.column_config.TextColumn(disabled=True),'線別':st.column_config.TextColumn(disabled=True),'原始列號':st.column_config.TextColumn(disabled=True),REMARK:st.column_config.TextColumn(disabled=True,width='large'),'來源筆數':st.column_config.NumberColumn(disabled=True),'試塗次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),'已知至少次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),MIN:st.column_config.NumberColumn(min_value=0,format='%.2f'),'首次試塗結果':st.column_config.SelectboxColumn(options=statuses),'最終試塗結果':st.column_config.SelectboxColumn(options=statuses),'生產判定':st.column_config.SelectboxColumn(options=['可投產','不投產','退料','推定退料','特採投產','特採待確認',UNKNOWN]),'最終結果判定依據':st.column_config.TextColumn(disabled=True,width='large'),'訂單類型':st.column_config.SelectboxColumn(options=[NORMAL,MULTI]),'資料狀態':st.column_config.SelectboxColumn(options=['已確認','待確認']),'主要異常':st.column_config.SelectboxColumn(options=[UNKNOWN,*REASONS.keys(),'其他']),'納入分析':st.column_config.CheckboxColumn(),'重複試塗':st.column_config.TextColumn(disabled=True)}
-        st.subheader('PVF 試塗案件確認')
-        st.caption('主表僅顯示分析必要欄位；其他欄位保留於完整稽核，必要時可透過表格欄位設定顯示。')
-        st.caption('切換Task前請先按「套用人工確認及修正」，已儲存的修正會保留於本次使用階段。')
+        st.subheader('PVF 試塗次數已確認案件')
+        st.caption('包含明確紀錄、合理推定與人工確認；待確認次數案件另列。兩表修正後按下方按鈕一次儲存。')
+        confirmed=edit[edit['試塗次數'].notna()].copy()
+        pending=edit[edit['試塗次數'].isna()].copy()
         with st.form('edit_form_'+key+'_'+str(st.session_state['editor_version'])):
-            edited=st.data_editor(edit,column_order=EVENT_MAIN_COLUMNS,column_config=cfg,hide_index=True,height=430,num_rows='fixed',use_container_width=True,key='editor_'+key+'_'+str(st.session_state['editor_version']))
+            st.caption(f'已確認次數：{len(confirmed)}件')
+            edited_confirmed=st.data_editor(event_main_view(confirmed),column_order=EVENT_MAIN_COLUMNS,column_config=cfg,hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_known_'+key+'_'+str(st.session_state['editor_version']))
+            st.subheader(f'試塗次數待確認案件（{len(pending)}件）')
+            st.caption('請對照原始備註與判定依據；可直接填寫試塗次數，儲存後移至已確認表。其餘有效指標仍納入分析。')
+            pending_view=unknown_count_view(pending)
+            readonly=['已知至少次數','次數判定依據','原始列號',REMARK]
+            edited_pending=st.data_editor(pending_view,column_order=[*EVENT_MAIN_COLUMNS,*readonly],column_config={**cfg,'已知至少次數':st.column_config.NumberColumn(disabled=True),'次數判定依據':st.column_config.TextColumn(disabled=True,width='large')},hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_pending_'+key+'_'+str(st.session_state['editor_version']))
             saved=st.form_submit_button('套用人工確認及修正',type='primary')
         if saved:
-            # Keep hidden columns even if a frontend returns only visible columns.
-            if not set(edit.columns).issubset(edited.columns):
-                merged=edit.set_index('事件編號',drop=False).copy()
-                supplied=edited.set_index('事件編號',drop=False)
-                for c in supplied.columns:
-                    if c!='事件編號' and c in merged.columns: merged.loc[supplied.index,c]=supplied[c]
-                edited=merged.reset_index(drop=True)
+            merged=edit.set_index('事件編號',drop=False).copy()
+            for supplied in [edited_confirmed,edited_pending]:
+                supplied=supplied.set_index('事件編號',drop=False)
+                for c in EVENT_MAIN_COLUMNS:
+                    if c!='事件編號' and c in supplied.columns and c in merged.columns:
+                        merged.loc[supplied.index,c]=supplied[c]
+            edited=merged.reset_index(drop=True)
             changed_count=~(edited['試塗次數'].eq(edit['試塗次數'])|(edited['試塗次數'].isna()&edit['試塗次數'].isna())); edited.loc[changed_count,'次數判定方式']='人工確認'; edited.loc[changed_count,'次數判定依據']='人工修正（原始紀錄保留）';
             st.session_state['edited']=normalize_edits(edited); st.session_state['editor_version']+=1; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None); st.rerun()
         with st.expander('完整稽核與原始紀錄（需要時查看）',expanded=False):
@@ -845,7 +898,7 @@ def main():
         return f
     def task2():
         if render: st.header('Task 2｜試塗現況與趨勢分析')
-        if render: st.caption('整體期間內事件統計；首次合格率、重複率使用各自確認件數；次數分布以全部案件為分母，包含次數未確認。')
+        if render: st.caption('整體期間內事件統計；首次合格率、重複率使用各自確認件數；次數分布僅使用已確認／合理推定次數案件；待確認案件另圖與明細，其他有效指標照常統計。')
         m=metrics(d)
         if render:
             cols=st.columns(4)
@@ -860,17 +913,29 @@ def main():
             return
         monthly,chartset=trend_figures(d,overall,period,chart_type,phases if valid and ready else (),windows if valid and ready else ())
         if render:
-            st.caption('統計單位：'+period+'；次數分布及停機趨勢：'+chart_type+'；首次合格率依全域訂單條件顯示。無資料月份保留空白；可縮放圖表或調整整體分析期間。左側「圖表顯示訂單類型」可直接切換一般／多PASS訂單；時間單位可於各Task分析設定切換。')
-            if valid and ready: st.caption('陰影及虛線為已確認改善期間；跨改善日的月/季/年仍以整個統計期間彙總，精確比較請見Task 3。')
-        for name,fig in chartset.items(): show_fig(name,fig)
+            st.caption('統計單位：'+period+'；次數分布及停機趨勢：'+chart_type+'；首次合格率依全域訂單條件顯示。次數圖僅顯示有該類案件的期間（不代表其餘月份未生產）；其餘趨勢保留空白期間。左側「圖表顯示訂單類型」可直接切換一般／多PASS訂單；時間單位可於各Task分析設定切換。')
+            if valid and ready: st.caption('陰影為設定的改善期間（次數圖只標示完整落於階段內的期間）；精確比較請見Task 3。')
+        if render: st.caption('次數趨勢：柱高為實際案件數，色塊直接標示件數；比例見滑鼠提示及統計表（分母為次數已確認件數）。')
+        for name,fig in chartset.items():
+            if '次數待確認案件趨勢' not in name: show_fig(name,fig)
         maincols=['期間','訂單類型',*KPI]
         if render:
             tables['期間統計Matrix']=monthly
             st.subheader('期間統計彙整表')
             st.dataframe(monthly[maincols].round(2),use_container_width=True,hide_index=True)
-            with st.expander('各期間試塗次數及確認件數明細'):
-                st.dataframe(monthly.round(2),use_container_width=True,hide_index=True)
-        else: show_table('期間統計Matrix',monthly)
+        else: show_table('期間統計Matrix',monthly.drop(columns=['次數未確認案件數','次數未確認比例 (%)'],errors='ignore'))
+        tables['期間統計Matrix']=monthly.drop(columns=['次數未確認案件數','次數未確認比例 (%)'],errors='ignore')
+        count_cols=['期間','訂單類型','試塗次數確認件數',*[c+'案件數' for c in BUCKETS],*[c+'比例 (%)' for c in BUCKETS]]
+        if render: st.subheader('試塗次數統計（已確認）')
+        show_table('期間試塗次數已確認統計',monthly.loc[monthly['試塗次數確認件數'].gt(0),count_cols])
+        if render:
+            st.subheader('試塗次數待確認｜獨立稽核')
+            st.caption('待確認不列入次數分布；圖表依所選圖表訂單類型，表格涵蓋全域篩選範圍。可核對原始備註，至Task 1修正。')
+        for name,fig in chartset.items():
+            if '次數待確認案件趨勢' in name: show_fig(name,fig)
+        audit_cols=['期間','訂單類型','試塗案件數','次數未確認案件數','次數未確認比例 (%)']
+        show_table('期間次數待確認統計',monthly.loc[monthly['次數未確認案件數'].gt(0),audit_cols])
+        show_table('次數待確認明細',unknown_count_view(d))
     def task3():
         if render: st.header('Task 3｜改善前後成效分析')
         if not ready:
@@ -888,12 +953,15 @@ def main():
             for typ,g in compare_d[compare_d['訂單類型'].eq(chart_type)].groupby('訂單類型'):
                 gg=grouped(g,['改善階段']).set_index('改善階段').reindex(phases).reset_index(); f=go.Figure()
                 for p in phases:
-                    row=gg.loc[gg['改善階段']==p].iloc[0]; f.add_bar(name=p,x=BUCKETS,y=[row[x+'比例 (%)'] for x in BUCKETS])
-                f.update_layout(barmode='group'); f.update_yaxes(range=[0,100]); show_fig(typ+' 改善前後試塗次數分布',f)
+                    row=gg.loc[gg['改善階段']==p].iloc[0]; f.add_bar(name=p,x=BUCKETS,y=[row[x+'比例 (%)'] for x in BUCKETS],text=[f'{int(row[x+"案件數"])}件<br>{fmt(row[x+"比例 (%)"])}%' if pd.notna(row[x+'比例 (%)']) and row[x+'案件數']>0 else '' for x in BUCKETS],textposition='auto',textangle=0)
+                f.update_layout(barmode='group'); f.update_yaxes(range=[0,105],ticksuffix='%',title='已確認案件比例'); show_fig(typ+' 改善前後試塗次數分布',f)
                 f=go.Figure();
                 for p in phases:
                     y=g.loc[g['改善階段'].eq(p),MIN].dropna(); f.add_box(y=y,name=p,boxmean=True,boxpoints='all',jitter=.25,pointpos=0)
                 show_fig(typ+' 改善前後停機時間分布',f)
+            if render: st.caption('試塗次數分布以各階段已確認次數案件為分母；待確認件數獨立列示，不代表NG或0次。')
+            phase_audit=grouped(compare_d,['訂單類型','改善階段'])
+            show_table('改善階段次數待確認統計',phase_audit[['訂單類型','改善階段','試塗案件數','試塗次數確認件數','次數未確認案件數','次數未確認比例 (%)']])
             sv=savings(compare_d,phases); show_table('預估節省停機時間',sv)
             if render and not sv.empty: st.caption('依相同一般訂單/各PASS計算；無前後有效樣本或PASS待確認者不估算。非純試塗時間，不等同實際成本節省。')
             if render:
