@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V26.0'
+APP_VERSION='V27.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1057,8 +1057,18 @@ def style_chart(name, fig):
         height=min(720,max(480,46*len(bars[0].y)+210)); left=205; right=65
     if pareto: bottom=175; angle=-45 if ncat>7 else 0
     if ncat>20 and not horizontal: angle=-60; bottom=150 if not pareto else 190
+    # Reserve explicit legend slots: browser CJK font metrics can be zero during iframe initialization.
+    legend_names=[str(t.name or '') for t in traces if t.showlegend is not False and t.visible is not False]
+    def legend_width(label):
+        import unicodedata
+        plain=re.sub(r'<[^>]*>','',label)
+        return sum(14 if unicodedata.east_asian_width(c) in ('W','F','A') else 8 for c in plain)
+    entry=max(115,max((legend_width(n)+56 for n in legend_names),default=115))
     top=145 if phases else 105
-    fig.update_layout(title=dict(text=name,font=dict(size=24),x=.02,xanchor='left'),template='plotly_white',colorway=COLORS,autosize=False,width=width,height=height,font=dict(family=font,size=16,color='#203344'),margin=dict(l=left,r=right,t=top,b=bottom),legend=dict(orientation='h',x=0,xanchor='left',y=1.13 if phases else 1.04,yanchor='bottom',font=dict(size=14)),paper_bgcolor='#fff',plot_bgcolor='#fff',hoverlabel=dict(font=dict(size=15,family=font)),uniformtext=dict(minsize=11,mode='hide'))
+    base_top=top
+    rows=max(1,(len(legend_names)+max(1,(width-left-right)//entry)-1)//max(1,(width-left-right)//entry))
+    top+=28*(rows-1)
+    fig.update_layout(title=dict(text=name,font=dict(size=24),x=.02,xanchor='left'),template='plotly_white',colorway=COLORS,autosize=False,width=width,height=height,font=dict(family=font,size=16,color='#203344'),margin=dict(l=left,r=right,t=top,b=bottom),legend=dict(orientation='h',x=0,xanchor='left',y=1.13 if phases else 1.04,yanchor='bottom',font=dict(size=14,family=font),entrywidth=entry,entrywidthmode='pixels',itemsizing='constant',tracegroupgap=8),paper_bgcolor='#fff',plot_bgcolor='#fff',hoverlabel=dict(font=dict(size=15,family=font)),uniformtext=dict(minsize=11,mode='hide'))
     fig.update_xaxes(showline=True,mirror=True,linecolor='#8996a3',linewidth=1,tickfont=dict(size=14),title_font=dict(size=16),automargin=True,tickangle=0 if horizontal else angle)
     fig.update_yaxes(showline=True,linecolor='#8996a3',linewidth=1,tickfont=dict(size=14),title_font=dict(size=16),automargin=True,gridcolor='#e4e9ee',tickangle=0)
     for t in traces:
@@ -1098,7 +1108,7 @@ def style_chart(name, fig):
     hidden=0
     if traces and not bars and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
         hidden=_scatter_labels(fig,width,height)
-    meta=dict(fig.layout.meta or {}); meta.update(viewport_fit=True,hidden_scatter_labels=hidden); fig.update_layout(meta=meta)
+    meta=dict(fig.layout.meta or {}); meta.update(viewport_fit=True,hidden_scatter_labels=hidden,legend_slot=entry,legend_count=len(legend_names),legend_base_top=base_top); fig.update_layout(meta=meta)
     return fig
 
 
@@ -1139,8 +1149,15 @@ def chart_html(fig, name):
       host.dataset.hiddenLabels=String(hidden);
     }
     function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;resolve();});}
-    function resize(){if(!gd._fullLayout||resizing)return;const w=Math.max(1,Math.floor(host.clientWidth));if(Math.abs(gd._fullLayout.width-w)>2){resizing=true;Plotly.relayout(gd,{width:w,autosize:false}).then(()=>{resizing=false;schedule();}).catch(()=>{resizing=false;});}else schedule();}
-    function init(){if(!gd._fullLayout||!gd.on){setTimeout(init,30);return;}gd.on('plotly_afterplot',schedule);if(window.ResizeObserver)new ResizeObserver(resize).observe(host);window.addEventListener('resize',resize);resize();}
+    function resize(){if(!gd._fullLayout||resizing)return;
+      const w=Math.max(1,Math.floor(host.clientWidth)), m=gd.layout.meta||{}, margin=gd.layout.margin||{};
+      const slot=m.legend_slot||150, count=m.legend_count||0;
+      const available=Math.max(1,w-(margin.l||75)-(margin.r||45));
+      const rows=Math.max(1,Math.ceil(count/Math.max(1,Math.floor(available/slot))));
+      const top=(m.legend_base_top||105)+28*(rows-1);
+      if(Math.abs(gd._fullLayout.width-w)>2||margin.t!==top){resizing=true;Plotly.relayout(gd,{width:w,autosize:false,'margin.t':top}).then(()=>{resizing=false;schedule();}).catch(()=>{resizing=false;});}else schedule();}
+
+    function init(){if(!gd._fullLayout||!gd.on){setTimeout(init,30);return;}gd.on('plotly_afterplot',schedule);if(window.ResizeObserver)new ResizeObserver(resize).observe(host);window.addEventListener('resize',resize);resize();if(document.fonts&&document.fonts.ready)document.fonts.ready.then(()=>{if(gd._fullLayout)Plotly.redraw(gd).then(resize);});}
     init();})();</script>"""
     return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>'+html.escape(name)+'</title><style>html,body{margin:0;background:#fff;width:100%;}#pvf_host{width:100%;overflow:hidden;box-sizing:border-box;} .plotly-graph-div{max-width:100%;}</style></head><body><div id="pvf_host">'+body+'</div>'+script+'</body></html>'
 
