@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V28.0'
+APP_VERSION='V29.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1752,10 +1752,6 @@ def main():
         st.caption('初步判定為描述性比較；樣本少於5件、資料不足或製程組成改變皆須核對。')
         with st.expander('全部訂單類型結論（選用）'):
             st.dataframe(allc,hide_index=True,use_container_width=True)
-        st.subheader('後續改善重點')
-        for _,r in chosen['conclusion'].iterrows():
-            if any(x in r['改善判定'] for x in ['未見改善','資料不足','頻率上升']):
-                st.write(f'• {r["改善對象"]}：{r["改善前問題"]} → {r["改善後結果"]}；{r["改善判定"]}，建議核對原始紀錄與製程條件。')
         st.caption('沒有異常紀錄不等於沒有問題；比較前後資料品質及PASS、色號組成，才能進一步驗證塗料改善效果。')
     else:
         st.header('分析報告輸出'); st.caption('輸出涵蓋所有全域篩選訂單類型；不須先開啟各Task。Excel含完整稽核，Word為管理摘要，PNG及HTML可供簡報。')
