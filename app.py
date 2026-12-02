@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V27.0'
+APP_VERSION='V28.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1116,7 +1116,10 @@ def chart_html(fig, name):
     """Fit viewport, then suppress only colliding rendered SVG labels."""
     import html
     config={'toImageButtonOptions':{'format':'png','filename':name,'scale':2},'displaylogo':False,'responsive':True}
-    body=fig.to_html(full_html=False,include_plotlyjs=True,config=config,div_id='pvf_chart',default_width='100%')
+    import plotly.graph_objects as go
+    export_fig=go.Figure(fig)
+    export_fig.update_layout(width=None,autosize=True)
+    body=export_fig.to_html(full_html=False,include_plotlyjs=True,config=config,div_id='pvf_chart',default_width='100%')
     script=r"""<script>(function(){
     const gd=document.getElementById('pvf_chart'),host=document.getElementById('pvf_host');
     let queued=false,resizing=false;
@@ -1149,15 +1152,9 @@ def chart_html(fig, name):
       host.dataset.hiddenLabels=String(hidden);
     }
     function schedule(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;resolve();});}
-    function resize(){if(!gd._fullLayout||resizing)return;
-      const w=Math.max(1,Math.floor(host.clientWidth)), m=gd.layout.meta||{}, margin=gd.layout.margin||{};
-      const slot=m.legend_slot||150, count=m.legend_count||0;
-      const available=Math.max(1,w-(margin.l||75)-(margin.r||45));
-      const rows=Math.max(1,Math.ceil(count/Math.max(1,Math.floor(available/slot))));
-      const top=(m.legend_base_top||105)+28*(rows-1);
-      if(Math.abs(gd._fullLayout.width-w)>2||margin.t!==top){resizing=true;Plotly.relayout(gd,{width:w,autosize:false,'margin.t':top}).then(()=>{resizing=false;schedule();}).catch(()=>{resizing=false;});}else schedule();}
-
-    function init(){if(!gd._fullLayout||!gd.on){setTimeout(init,30);return;}gd.on('plotly_afterplot',schedule);if(window.ResizeObserver)new ResizeObserver(resize).observe(host);window.addEventListener('resize',resize);resize();if(document.fonts&&document.fonts.ready)document.fonts.ready.then(()=>{if(gd._fullLayout)Plotly.redraw(gd).then(resize);});}
+    // Plotly owns responsive sizing. Never relayout/redraw inside ResizeObserver.
+    let attempts=0;
+    function init(){if(!gd._fullLayout||!gd.on){if(++attempts<100)setTimeout(init,50);return;}gd.on('plotly_afterplot',schedule);schedule();if(document.fonts&&document.fonts.ready)document.fonts.ready.then(schedule);}
     init();})();</script>"""
     return '<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><title>'+html.escape(name)+'</title><style>html,body{margin:0;background:#fff;width:100%;}#pvf_host{width:100%;overflow:hidden;box-sizing:border-box;} .plotly-graph-div{max-width:100%;}</style></head><body><div id="pvf_host">'+body+'</div>'+script+'</body></html>'
 
@@ -1633,12 +1630,20 @@ def main():
     def show_fig(name,fig):
         figures[name]=style_chart(name,fig)
         if not render: return
-        from streamlit.components.v1 import html as component_html
-        html_doc=chart_html(fig,name)
-        component_html(html_doc,height=int(fig.layout.height)+24,scrolling=False)
-        st.caption('圖表自動配合畫面寬度；密集標籤僅保留不重疊者，完整數值可於滑鼠提示及統計表查看。')
-        if (fig.layout.meta or {}).get('hidden_scatter_labels',0): st.caption('密集點位的部分代碼改由滑鼠提示及上方統計表查看。')
-        st.download_button('下載互動圖表 HTML',html_doc,file_name=name+'.html',key='html_'+name)
+        # Native Streamlit Plotly rendering: one shared frontend runtime, no iframe/observer loop.
+        view=go.Figure(fig)
+        view.update_layout(width=None,autosize=True)
+        # Dense labels remain available through hover and the statistics table.
+        bars=[t for t in view.data if t.type=='bar']
+        if bars and not (view.layout.meta or {}).get('pareto_percent'):
+            horizontal=bars[0].orientation=='h'
+            points=max((len(t.y) for t in bars if t.y is not None),default=0)
+            if points*len(bars)>30 or (horizontal and points>8):
+                for t in bars: t.update(textposition='none')
+        st.plotly_chart(view,use_container_width=True,config={'displaylogo':False,'responsive':True,'toImageButtonOptions':{'format':'png','filename':name,'scale':2}},key='chart_'+name)
+        st.caption('圖例固定間距；密集數值可於滑鼠提示及統計表查看。圖表PNG可使用右上角相機下載。')
+        if st.checkbox('準備下載互動圖表 HTML',key='prepare_html_'+name):
+            st.download_button('下載互動圖表 HTML',chart_html(fig,name),file_name=name+'.html',key='html_'+name)
     def bar(df,x,ys,stack=False):
         fig=go.Figure();
         for y in ys: fig.add_bar(x=df[x],y=df[y],name=y,text=df[y].map(fmt),textposition='auto')
