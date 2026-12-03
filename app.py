@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""43CP PVF dashboard. Run: streamlit run app.py. No external AI or data upload service."""
+"""43CP PVF dashboard. Run: streamlit run app.py. No external AI. Optional server-side manual review storage."""
 import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V36.0'
+APP_VERSION='V37.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -668,10 +668,10 @@ def batch_trial_summary(ledger):
     return pd.DataFrame(rows,columns=cols)
 
 def event_main_view(d):
-    return d[[c for c in EVENT_MAIN_COLUMNS+['改善階段'] if c in d.columns]].copy()
+    return d[[c for c in EVENT_MAIN_COLUMNS+['人工確認狀態','人工確認','改善階段'] if c in d.columns]].copy()
 
 def unknown_count_view(d):
-    cols=[*EVENT_MAIN_COLUMNS,'已知至少次數','次數判定依據','原始列號',REMARK]
+    cols=[*EVENT_MAIN_COLUMNS,'人工確認狀態','人工確認','已知至少次數','次數判定依據','原始列號',REMARK]
     return d.loc[d['試塗次數'].isna(),[c for c in cols if c in d.columns]].sort_values(DATE).copy()
 
 def event_export_tables(d):
@@ -1751,6 +1751,123 @@ def management_conclusion(g,phases,typ,ef,qf,cov):
     return pd.DataFrame(rows)
 
 
+# V37: persistent field-level review overlay. Source workbook is never modified.
+REVIEW_SCHEMA=1
+REVIEW_FIELDS=[c for c in EVENT_MAIN_COLUMNS if c not in ('事件編號',DATE)]
+REVIEW_STATUS='人工確認狀態'
+
+def review_scalar(v):
+    if pd.isna(v): return None
+    if isinstance(v,(np.bool_,bool)): return bool(v)
+    if isinstance(v,(np.integer,int)): return int(v)
+    if isinstance(v,(np.floating,float)): return float(v) if np.isfinite(v) else None
+    if isinstance(v,(dt.date,dt.datetime,pd.Timestamp)): return v.isoformat()
+    return str(v)
+
+def review_keys(events,links):
+    # Fingerprint source content, not Excel row number or mutable AI classifications.
+    # A split, merge, source change, or indistinguishable duplicate must not inherit edits.
+    fields=[DATE,'開始時間','結束時間',MIN,'停機代號說明',REMARK]
+    keys={}
+    for eid,g in links.groupby('事件編號',sort=False):
+        payload=sorted(json.dumps([review_scalar(r.get(c)) for c in fields],ensure_ascii=False,separators=(',',':')) for _,r in g.iterrows())
+        if payload: keys[str(eid)]=hashlib.sha256(('43CP|review-v1|'+json.dumps(payload,ensure_ascii=False,separators=(',',':'))).encode()).hexdigest()
+    from collections import Counter
+    counts=Counter(keys.values())
+    return {eid:k for eid,k in keys.items() if counts[k]==1 and eid in set(events['事件編號'].astype(str))}
+
+def review_validate(record):
+    if not isinstance(record,dict) or not isinstance(record.get('fields'),dict) or type(record.get('confirmed')) is not bool: raise ValueError('確認紀錄格式錯誤')
+    fields={}
+    for c,v in record['fields'].items():
+        if c not in REVIEW_FIELDS: raise ValueError('未知確認欄位')
+        if c=='試塗次數':
+            if v is not None and (type(v) not in (int,float) or not np.isfinite(v) or not 1<=v<=1000 or v%1): raise ValueError('試塗次數須為正整數')
+        elif c==MIN:
+            if v is not None and (type(v) not in (int,float) or not np.isfinite(v) or v<0): raise ValueError('停機時間格式錯誤')
+        elif c=='納入分析':
+            if type(v) is not bool: raise ValueError('納入分析格式錯誤')
+        elif v is not None and (not isinstance(v,str) or len(v)>20000): raise ValueError('文字欄位格式錯誤')
+        if c in ('首次試塗結果','最終試塗結果') and v not in ('OK','NG','特採','特採待確認',UNKNOWN): raise ValueError('試塗結果格式錯誤')
+        if c=='生產判定' and v not in ('可投產','不投產','退料','推定退料','暫緩投產','特採投產','特採待確認',UNKNOWN): raise ValueError('生產判定格式錯誤')
+        if c=='訂單類型' and v not in (NORMAL,MULTI): raise ValueError('訂單類型格式錯誤')
+        if c=='資料狀態' and v not in ('已確認','待確認'): raise ValueError('資料狀態格式錯誤')
+        fields[c]=v
+    return {'fields':fields,'confirmed':record['confirmed'],'updated_at':str(record.get('updated_at',''))[:64]}
+
+def review_apply(events,keys,records):
+    d=events.copy(); d[REVIEW_STATUS]='系統判定'; d['人工確認']=False
+    for i,r in d.iterrows():
+        k=keys.get(str(r['事件編號'])); rec=records.get(k)
+        if not k: d.at[i,REVIEW_STATUS]='來源識別衝突，待確認'; continue
+        if not rec or not (rec['fields'] or rec['confirmed']): continue
+        for c,v in rec['fields'].items():
+            if c in d.columns: d.at[i,c]=v
+        if '試塗次數' in rec['fields']:
+            d.at[i,'次數判定方式']='人工確認'; d.at[i,'次數判定依據']='人工確認紀錄（原始紀錄保留）'
+        if '最終試塗結果' in rec['fields'] or '生產判定' in rec['fields']: d.at[i,'最終結果判定依據']='人工確認紀錄（原始紀錄保留）'
+        d.at[i,'人工確認']=rec['confirmed']; d.at[i,REVIEW_STATUS]='人工已確認' if rec['confirmed'] else '人工已修正'
+    return normalize_edits(d)
+
+def review_changes(before,after,keys,records):
+    old=before.set_index('事件編號'); new=after.set_index('事件編號'); updates={}; conflicts=[]
+    for eid,r in new.iterrows():
+        o=old.loc[eid]; changed={c:review_scalar(r[c]) for c in REVIEW_FIELDS if c in r.index and review_scalar(r[c])!=review_scalar(o[c])}
+        checked=bool(r.get('人工確認',False)); was=bool(o.get('人工確認',False))
+        if not changed and checked==was: continue
+        k=keys.get(str(eid))
+        if not k: conflicts.append(str(eid)); continue
+        rec=records.get(k,{'fields':{},'confirmed':False}); fields=dict(rec['fields']); fields.update(changed)
+        # Explicit confirmation freezes even unchanged fields. Ordinary edits freeze only touched fields.
+        if checked: fields.update({c:review_scalar(r[c]) for c in REVIEW_FIELDS if c in r.index})
+        updates[k]=review_validate({'fields':fields,'confirmed':checked,'updated_at':dt.datetime.now(dt.timezone.utc).isoformat()})
+    return updates,conflicts
+
+def review_backup(records,namespace):
+    return json.dumps({'schema':REVIEW_SCHEMA,'namespace':namespace,'records':records},ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
+
+def review_read_backup(raw,namespace):
+    if len(raw)>20_000_000: raise ValueError('備份檔過大')
+    obj=json.loads(raw.decode('utf-8-sig'))
+    if not isinstance(obj,dict) or obj.get('schema')!=REVIEW_SCHEMA or obj.get('namespace')!=namespace or not isinstance(obj.get('records'),dict): raise ValueError('備份版本或資料庫命名空間不符')
+    out={}
+    for k,v in obj['records'].items():
+        if not re.fullmatch('[0-9a-f]{64}',k): raise ValueError('來源識別碼格式錯誤')
+        out[k]=review_validate(v)
+    return out
+
+class ReviewRemote:
+    # Supabase PostgREST; credentials stay on the server. No raw workbook/remarks are transmitted.
+    def __init__(self,url,key,namespace):
+        from urllib.parse import urlsplit
+        url=url.rstrip('/'); p=urlsplit(url)
+        if p.scheme!='https' or not p.hostname or p.username or p.password or p.query or p.fragment: raise ValueError('Supabase URL 必須為 HTTPS')
+        if not key or not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',namespace): raise ValueError('確認資料庫設定不完整')
+        self.url=url+'/rest/v1/pvf_manual_reviews'; self.key=key; self.namespace=namespace
+    def request(self,method,params,body=None):
+        from urllib.parse import urlencode
+        from urllib.request import Request,urlopen
+        from urllib.error import HTTPError,URLError
+        headers={'apikey':self.key,'Authorization':'Bearer '+self.key,'Accept':'application/json','Content-Type':'application/json'}
+        if method=='POST': headers['Prefer']='resolution=merge-duplicates,return=minimal'
+        req=Request(self.url+'?'+urlencode(params),data=None if body is None else json.dumps(body,ensure_ascii=False,allow_nan=False).encode('utf-8'),headers=headers,method=method)
+        try:
+            with urlopen(req,timeout=12) as res: raw=res.read()
+        except HTTPError as ex: raise RuntimeError(f'線上資料庫 HTTP {ex.code}') from None
+        except (URLError,TimeoutError): raise RuntimeError('線上資料庫連線失敗') from None
+        return json.loads(raw) if raw else None
+    def load(self,keys):
+        keys=sorted(set(keys)); out={}
+        for i in range(0,len(keys),25):
+            data=self.request('GET',{'select':'fingerprint,payload','namespace':'eq.'+self.namespace,'fingerprint':'in.('+','.join(keys[i:i+25])+')','limit':'25'})
+            for r in data or []:
+                if r['fingerprint'] in keys: out[r['fingerprint']]=review_validate(r['payload'])
+        return out
+    def save(self,records):
+        # A single upsert request for the current batch; different events are never overwritten.
+        if records: self.request('POST',{'on_conflict':'namespace,fingerprint'},[{'namespace':self.namespace,'fingerprint':k,'payload':review_validate(v)} for k,v in records.items()])
+
+
 def main():
     import streamlit as st
     import plotly.graph_objects as go
@@ -1788,9 +1905,50 @@ def main():
     except Exception as ex: st.error(f'讀取失敗：{ex}'); st.stop()
     if events.empty: st.warning('未找到PVF試塗候選事件。請檢查欄位或原始備註。'); st.stop()
     key=APP_VERSION+'_'+fileid+'_'+sheet
+    keys=review_keys(events,links)
+    remote=None; namespace='43cp-pvf'; config_error=''
+    try:
+        config=st.secrets.get('pvf_review',{})
+    except Exception: config={}
+    try:
+        namespace=str(config.get('namespace','43cp-pvf'))
+        if config.get('url') or config.get('service_role_key'):
+            remote=ReviewRemote(str(config.get('url','')),str(config.get('service_role_key','')),namespace)
+    except Exception: config_error='線上資料庫設定錯誤，請檢查 Secrets。'
+    state=st.session_state.setdefault('pvf_review_store_v1',{})
+    store=state.setdefault(namespace,{'records':{},'pending':{},'loaded':set(),'error':''})
+    records=store['records']; pending_sync=store['pending']
     existing=st.session_state.get('edited')
-    if st.session_state.get('dataset_key')!=key or not isinstance(existing,pd.DataFrame) or not set(events.columns).issubset(existing.columns):
-        st.session_state['dataset_key']=key; st.session_state['edited']=events.copy(); st.session_state['editor_version']=0; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None)
+    new_dataset=st.session_state.get('dataset_key')!=key or not isinstance(existing,pd.DataFrame) or not set(events.columns).issubset(existing.columns)
+    if new_dataset:
+        if remote:
+            store['loaded'].discard(key)
+            try:
+                loaded=remote.load(keys.values())
+                for k in keys.values():
+                    if k not in pending_sync: records.pop(k,None)
+                records.update({k:v for k,v in loaded.items() if k not in pending_sync}); store['error']=''; store['loaded'].add(key)
+            except Exception: store['error']='無法讀取線上確認紀錄；目前可能未套用歷史結果。'
+        st.session_state['dataset_key']=key; st.session_state['edited']=review_apply(events,keys,records); st.session_state['editor_version']=0
+        st.session_state.pop('v26_exports',None)
+    def refresh_review():
+        st.session_state['edited']=review_apply(events,keys,records); st.session_state['editor_version']+=1
+        for k in ('word_report','excel_report','v26_exports'): st.session_state.pop(k,None)
+    def sync_review():
+        if not remote: return False
+        if key not in store['loaded']:
+            store['error']='尚未成功讀取線上紀錄，為避免覆蓋舊資料，請先重新讀取。'; return False
+        try:
+            remote.save(dict(pending_sync)); pending_sync.clear(); store['error']=''; return True
+        except Exception: store['error']='線上儲存失敗；修正仍在本次工作階段，請下載備份或重試。'; return False
+    def persist_updates(updates):
+        records.update(updates); pending_sync.update(updates)
+        return sync_review() if remote else False
+    if config_error: st.warning(config_error)
+    if store['error']: st.warning(store['error'])
+    if remote and pending_sync: st.warning(f'尚有 {len(pending_sync)} 件人工確認未同步。')
+    if not remote: st.sidebar.caption('人工確認：備份模式（未設定線上資料庫）')
+    else: st.sidebar.caption('人工確認：線上資料庫' + ('（待同步）' if pending_sync else ''))
     if page==pages[0]:
         st.header('Task 1｜資料擷取與確認')
         with st.expander('資料稽核與事件確認（建議先檢查）',expanded=True):
@@ -1799,32 +1957,63 @@ def main():
             st.caption("僅顯示PVF試塗案件及其來源紀錄；PVF其他待核對紀錄不計入統計。含覆塗、試製或特殊核准者仍須確認。")
             st.info('分析工作表：'+sheet+'｜'+source_mode)
             st.caption('依PVF、PNB、批號及關聯紀錄自動辨識；符合單次或再試次數推定條件者自動納入次數KPI（保留判定依據）；合併及PASS變更需核對；交接時間不計入試塗停機。')
+        with st.expander('人工確認紀錄管理',expanded=True):
+            active=sum(bool(records.get(k,{}).get('fields') or records.get(k,{}).get('confirmed')) for k in keys.values())
+            st.caption(f'本次資料已套用人工確認／修正：{active} 件。原始Excel不變。來源內容或事件合併範圍改變時不自動套用。')
+            if remote:
+                st.caption('已設定線上儲存；儲存按鈕成功後，下次上傳相同來源會自動套用。')
+                if st.button('重新讀取線上確認紀錄'):
+                    try:
+                        loaded=remote.load(keys.values())
+                        for k in keys.values():
+                            if k not in pending_sync: records.pop(k,None)
+                        records.update({k:v for k,v in loaded.items() if k not in pending_sync}); store['error']=''; store['loaded'].add(key); refresh_review(); st.rerun()
+                    except Exception: st.error('讀取失敗；保留本次資料。')
+                if pending_sync and st.button('重試同步人工確認紀錄'):
+                    sync_review(); st.rerun()
+            else: st.info('未設定線上資料庫：請下載確認備份，下次上傳原始Excel後匯入備份。關閉或重啟App後，未備份的修正可能遺失。')
+            backup=st.file_uploader('匯入歷史人工確認備份（JSON）',type=['json'],key='review_backup_upload_'+key)
+            if backup is not None and st.button('套用備份（同來源紀錄）',disabled=bool(remote and key not in store['loaded'])):
+                try:
+                    imported=review_read_backup(backup.getvalue(),namespace)
+                    # Explicit import only; do not silently overwrite a newer saved correction.
+                    applicable={k:v for k,v in imported.items() if k in set(keys.values()) and (k not in records or v.get('updated_at','')>records[k].get('updated_at',''))}
+                    persist_updates(applicable); refresh_review(); st.session_state['review_notice']=f'已匯入 {len(applicable)} 件；未匹配或較舊紀錄不覆蓋。'; st.rerun()
+                except Exception as ex: st.error('備份匯入失敗：'+str(ex))
+            st.download_button('下載人工確認備份 JSON',review_backup(records,namespace),'PVF_人工確認紀錄.json',mime='application/json')
+            if len(keys)<len(events): st.warning('部分來源紀錄無法唯一識別；不會自動儲存或套用，請核對原始資料。')
+        if st.session_state.get('review_notice'): st.info(st.session_state.pop('review_notice'))
         edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
         statuses=['OK','NG','特採','特採待確認',UNKNOWN]
         cfg={'事件編號':st.column_config.TextColumn(disabled=True),'線別':st.column_config.TextColumn(disabled=True),'原始列號':st.column_config.TextColumn(disabled=True),REMARK:st.column_config.TextColumn(disabled=True,width='large'),'來源筆數':st.column_config.NumberColumn(disabled=True),'試塗次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),'已知至少次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),MIN:st.column_config.NumberColumn(min_value=0,format='%.2f'),'首次試塗結果':st.column_config.SelectboxColumn(options=statuses),'最終試塗結果':st.column_config.SelectboxColumn(options=statuses),'生產判定':st.column_config.SelectboxColumn(options=['可投產','不投產','退料','推定退料','暫緩投產','特採投產','特採待確認',UNKNOWN]),'最終結果判定依據':st.column_config.TextColumn(disabled=True,width='large'),'訂單類型':st.column_config.SelectboxColumn(options=[NORMAL,MULTI]),'資料狀態':st.column_config.SelectboxColumn(options=['已確認','待確認']),'主要異常':st.column_config.SelectboxColumn(options=[UNKNOWN,*REASONS.keys(),'其他']),'納入分析':st.column_config.CheckboxColumn(),'重複試塗':st.column_config.TextColumn(disabled=True)}
+        cfg[DATE]=st.column_config.DatetimeColumn(disabled=True,format='YYYY-MM-DD'); cfg[REVIEW_STATUS]=st.column_config.TextColumn(disabled=True); cfg['人工確認']=st.column_config.CheckboxColumn(help='核對整筆結果後勾選；未勾選時只儲存有修改的欄位。')
         st.subheader('PVF 試塗次數已確認案件')
-        st.caption('包含明確紀錄、合理推定與人工確認；待確認次數案件另列。兩表修正後按下方按鈕一次儲存。')
+        st.caption('包含明確紀錄、合理推定與人工確認；待確認次數案件另列。兩表修正後按下方按鈕一次儲存。人工確認欄可勾選整筆已核對；異常標籤修正僅影響案件摘要，逐次異常圖仍依原始證據。')
         confirmed=edit[edit['試塗次數'].notna()].copy()
         pending=edit[edit['試塗次數'].isna()].copy()
         with st.form('edit_form_'+key+'_'+str(st.session_state['editor_version'])):
             st.caption(f'已確認次數：{len(confirmed)}件')
-            edited_confirmed=st.data_editor(event_main_view(confirmed),column_order=EVENT_MAIN_COLUMNS,column_config=cfg,hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_known_'+key+'_'+str(st.session_state['editor_version']))
+            edited_confirmed=st.data_editor(event_main_view(confirmed),column_order=[*EVENT_MAIN_COLUMNS,REVIEW_STATUS,'人工確認'],column_config=cfg,hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_known_'+key+'_'+str(st.session_state['editor_version']))
             st.subheader(f'試塗次數待確認案件（{len(pending)}件）')
             st.caption('請對照原始備註與判定依據；可直接填寫試塗次數，儲存後移至已確認表。其餘有效指標仍納入分析。')
             pending_view=unknown_count_view(pending)
             readonly=['已知至少次數','次數判定依據','原始列號',REMARK]
-            edited_pending=st.data_editor(pending_view,column_order=[*EVENT_MAIN_COLUMNS,*readonly],column_config={**cfg,'已知至少次數':st.column_config.NumberColumn(disabled=True),'次數判定依據':st.column_config.TextColumn(disabled=True,width='large')},hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_pending_'+key+'_'+str(st.session_state['editor_version']))
-            saved=st.form_submit_button('套用人工確認及修正',type='primary')
+            edited_pending=st.data_editor(pending_view,column_order=[*EVENT_MAIN_COLUMNS,REVIEW_STATUS,'人工確認',*readonly],column_config={**cfg,'已知至少次數':st.column_config.NumberColumn(disabled=True),'次數判定依據':st.column_config.TextColumn(disabled=True,width='large')},hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_pending_'+key+'_'+str(st.session_state['editor_version']))
+            saved=st.form_submit_button('儲存人工確認及修正',type='primary',disabled=bool(remote and key not in store['loaded']))
         if saved:
             merged=edit.set_index('事件編號',drop=False).copy()
             for supplied in [edited_confirmed,edited_pending]:
                 supplied=supplied.set_index('事件編號',drop=False)
-                for c in EVENT_MAIN_COLUMNS:
-                    if c!='事件編號' and c in supplied.columns and c in merged.columns:
-                        merged.loc[supplied.index,c]=supplied[c]
-            edited=merged.reset_index(drop=True)
-            changed_count=~(edited['試塗次數'].eq(edit['試塗次數'])|(edited['試塗次數'].isna()&edit['試塗次數'].isna())); edited.loc[changed_count,'次數判定方式']='人工確認'; edited.loc[changed_count,'次數判定依據']='人工修正（原始紀錄保留）';
-            st.session_state['edited']=normalize_edits(edited); st.session_state['editor_version']+=1; st.session_state.pop('word_report',None); st.session_state.pop('excel_report',None); st.rerun()
+                for c in [*REVIEW_FIELDS,'人工確認']:
+                    if c in supplied.columns and c in merged.columns: merged.loc[supplied.index,c]=supplied[c]
+            try:
+                edited=normalize_edits(merged.reset_index(drop=True))
+                updates,conflicts=review_changes(edit,edited,keys,records)
+                ok=persist_updates(updates) if updates else False
+                refresh_review()
+                st.session_state['review_notice']=f'本次儲存 {len(updates)} 件。'+('已同步線上資料庫。' if ok else '請下載備份；尚未完成線上同步。' if updates else '無新增修正。')+(' 無法唯一識別，未儲存：'+', '.join(conflicts) if conflicts else '')
+                st.rerun()
+            except ValueError as ex: st.error(str(ex))
         with st.expander('完整稽核與原始紀錄（需要時查看）',expanded=False):
             ed=normalize_edits(st.session_state['edited']);
             cov=metrics(ed); st.dataframe(pd.DataFrame([{'資料項目':'試塗次數','有效件數':cov['試塗次數確認件數']},{'資料項目':'首次結果','有效件數':cov['首次結果確認件數']},{'資料項目':'最終結果','有效件數':cov['最終結果確認件數']},{'資料項目':'退料判定','有效件數':cov['退料判定確認件數']},{'資料項目':'重複試塗','有效件數':cov['重複試塗確認件數']},{'資料項目':'停機時間','有效件數':cov['有效停機紀錄件數']}]).assign(總案件=len(ed)),hide_index=True)
@@ -1846,8 +2035,11 @@ def main():
             with st.expander('逐次原始證據'):
                 st.dataframe(display,hide_index=True,use_container_width=True)
         st.download_button('下載標準化資料與稽核 Excel',excel_bytes({**event_export_tables(ed),'具體異常明細':f1,'逐次試塗明細':ledger,'面漆批號統計':batch_summary,'試塗明細':details,'來源紀錄':links,'PVF待核對試塗紀錄':candidates,'資料稽核':pd.DataFrame([audit])}),'PVF_normalized.xlsx')
-        if st.button('還原自動擷取結果'):
-            st.session_state['edited']=events.copy(); st.session_state['editor_version']+=1; st.rerun()
+        with st.expander('還原自動擷取結果（清除本次資料人工修正）'):
+            reset=st.checkbox('確認清除本次資料的已儲存人工確認紀錄')
+            if st.button('清除並還原',disabled=not reset or bool(remote and key not in store['loaded'])):
+                updates={k:{'fields':{},'confirmed':False,'updated_at':dt.datetime.now(dt.timezone.utc).isoformat()} for k in keys.values() if k in records}
+                persist_updates(updates); refresh_review(); st.rerun()
     ed=normalize_edits(st.session_state['edited']); ed=ed[ed['納入分析'].fillna(False)&ed[DATE].notna()].copy()
     if ed.empty: st.warning('無有效日期或納入分析案件。'); st.stop()
     lo,hi=ed[DATE].min().date(),ed[DATE].max().date()
@@ -1890,7 +2082,7 @@ def main():
     d=ed.copy()
     if order_type!='全部訂單': d=d[d['訂單類型'].eq(order_type)]
     if pass_sel is not None: d=d[d['PASS類別'].isin(pass_sel)]
-    if only: d=d[d['資料狀態'].eq('已確認')]
+    if only: d=d[d['資料狀態'].eq('已確認')|d['人工確認'].eq(True)]
     if primer: d=d[d['底漆代碼'].isin(primer)]
     if top: d=d[d['面漆代碼'].isin(top)]
     if orderq: d=d[d['訂單號碼'].fillna('').str.contains(orderq,case=False,regex=False)]
