@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V30.0'
+APP_VERSION='V33.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -58,19 +58,56 @@ def pass_info(t):
     if re.search(r'[2-9]\s*PASS|多\s*PASS',header,re.I): return '',True,'PASS序號未明'
     return '',False,''
 
+# Measurement tokens are never paint identifiers, including normalized micro signs.
+MEASUREMENT_TOKEN=re.compile(r'\d+(?:\.\d+)?\s*(?:UM|[Μµμ]M|MM|CM|GU|NM|M)(?![A-Z0-9])',re.I)
+
+def valid_material_code(value):
+    code=norm(value).upper()
+    return bool(code and not MEASUREMENT_TOKEN.fullmatch(code) and not re.fullmatch(r'\d+(?:\.\d+)?',code))
+
+# R14: explicit coating designation wins; a bare main trial paint is top coat.
+MATERIAL_LABEL=re.compile(r'(背面底漆|背底漆|背底|背面漆|背漆|正面底漆|正面底|正底漆|面底漆|面底|正底|底漆|正面漆|面漆|正面|背面)\s*[:：]?\s*(?:[A-Z]?\d{2})?$',re.I)
+LABELLED_FULL=re.compile(r'(?:背面底漆|背底漆|背底|背面漆|背漆|正面底漆|正面底|正底漆|面底漆|面底|正底|底漆|正面漆|面漆|正面|背面)\s*[:：]?\s*((?:PS[A-Z0-9]{7}|PN[A-Z0-9]{7}|TSB[A-Z0-9]{6}))(?![A-Z0-9])',re.I)
+
+def material_mentions(t):
+    spans={(m.start(1),m.end(1)):m.group(1).upper() for m in PAINT.finditer(t)}
+    spans.update({(m.start(1),m.end(1)):m.group(1).upper() for m in LABELLED_FULL.finditer(t)})
+    raw=[]
+    for (start,end),code in sorted(spans.items()):
+        if not valid_material_code(code): continue
+        lab=MATERIAL_LABEL.search(t[max(0,start-28):start])
+        raw.append((start,end,code,layer_name(lab.group(1)) if lab else None))
+    explicit={}
+    for _,_,code,lay in raw:
+        if lay: explicit.setdefault(code,set()).add(lay)
+    out=[]; seen={}
+    for i,(start,end,code,lay) in enumerate(raw):
+        if lay is None:
+            if len(explicit.get(code,set()))==1: lay=next(iter(explicit[code]))
+            elif code in seen: lay=seen[code]
+            # A known primer family with direct primer-quality evidence is not an unspecified top coat.
+            elif code.startswith('PNBP') and re.search(r'正底漆(?:總)?膜厚|正底漆表面|面底漆表面|面底漆(?:總)?膜厚',t): lay='底漆'
+            elif i==0: lay='面漆'
+            elif code.startswith('PNBP'): lay='底漆'
+        if lay: seen[code]=lay
+        out.append((start,end,code,lay))
+    return out
+
 def paint_codes(t):
-    # PN B P codes can be primer; never infer front primer from back primer or thickness.
-    p=next((m for m in PRIMER.finditer(t) if not re.fullmatch(r'\d+(?:UM|GU|MM)',m.group(1),re.I)),None); primer=p.group(1).upper() if p else ''
-    tops=[]
-    for m in PAINT.finditer(t):
-        code=m.group(1).upper()
-        if code.startswith('PNBP'):
-            if not primer: primer=code
-        elif not re.search(r'背(?:面)?(?:底漆|底|漆|面漆)?\s*[:：]?\s*$',t[max(0,m.start()-12):m.start()]) and code not in tops: tops.append(code)
-    if not primer:
-        m=re.search(r'(?:^|[\s/])(?:面底漆|正底漆|底漆)\s*[:：]?\s*(\d[A-Z0-9]{3})(?![A-Z0-9])',t,re.I)
-        if m: primer=m.group(1).upper()
-    return primer,' / '.join(tops)
+    mentions=material_mentions(t)
+    primers=[code for _,_,code,lay in mentions if lay=='底漆']
+    tops=list(dict.fromkeys(code for _,_,code,lay in mentions if lay=='面漆'))
+    if not primers:
+        p=next((m for m in PRIMER.finditer(t) if valid_material_code(m.group(1))),None)
+        if p: primers.append(p.group(1).upper())
+    return (primers[0] if primers else ''),' / '.join(tops)
+
+# R15: a dated prior trial/return is background, not a new defect or current return.
+# Require an explicit historical date or prior-trial wording AND past return/closure.
+HISTORICAL_TRIAL=re.compile(r'(?:\d{1,2}\s*[/月]\s*\d{1,2}\s*日?\s*|(?:前次|上次|先前|之前)\s*)試塗[^,，。;；\n()（）]{0,100}?(?:退料|退漆|暫緩投產)(?=\s*(?:[,，。;；\n()（）/]|$))',re.I)
+
+def current_trial_text(t):
+    return HISTORICAL_TRIAL.sub('',t)
 
 # A length-qualified trial is an actual observation, not a PASS or a numbered instruction.
 TRIAL_LENGTH=re.compile(r'\s*試(?:塗|製)\s*(?:約\s*)?\d+(?:\.\d+)?\s*(?:公尺|米|M(?![A-Z]))',re.I)
@@ -146,7 +183,7 @@ def outcome(ts, lasttext, obs, explicit, plain, hard_closed, pending):
     Unknown observations remain unknown. An all-NG inference requires a closed event.
     """
     # Ignore prior-return dates in trial headers (e.g. PVF/6月24日NG退).
-    current=re.sub(r'試塗\s*\([^)]*\)', '', lasttext, flags=re.I)
+    current=re.sub(r'試塗\s*\([^)]*\)', '', current_trial_text(lasttext), flags=re.I)
     nmax=max(obs,default=0)
     picked=list(PRODUCTION_ORD.finditer(ts)); chosen=number(picked[-1].group(1)) if picked else 0
     # Generic result is an event summary; explicit final takes precedence.
@@ -336,6 +373,12 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 between=events[events.index(previous)+1:]
                 if between and all(v['order']==order and v['pass'] and v['pass']!=pno for v in between):
                     active=previous; link=True
+        # R13: reviewed D3K41U510 case. Same date, material and order; the
+        # later production recoat is counted as a follow-up under the agreed event scope.
+        if not link and trial_kind and order=='D3K41U510' and str(r[DATE].date())=='2025-07-30' and top=='PNBCE11R4' and 'N114-723' in front_batches and not ns and plain=='NG' and measured(t) and re.search(r'因生產時.*刮傷.*再覆塗',t) and '暫緩投產' in t:
+            prior=next((v for v in reversed(events) if v['order']==order and v['date']==r[DATE] and v['top']==top and 'N114-723' in v['batches'] and v['pass']==pno and set(v['obs'])=={1} and RETRY.search(v['rows'][-1][REMARK]) and not v['hard_closed']),None)
+            if prior is not None:
+                active=prior; link=True; active['flags'].add('R13人工審議歸併：同日後續覆塗；次數合理推定')
         if link and not evidence: evidence.append('關聯紀錄'); identified['關聯紀錄']+=1
         if not link and not is_scope:
             if evidence and not other and (trial_text or trial_kind): candidates.append({**{k:r.get(k) for k in ['原始列號',DATE,MIN,REMARK]},'PVF判定依據':' / '.join(evidence),'判定':'非試塗或關聯待確認'})
@@ -370,7 +413,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
             old['text'].append(f"Excel列{r['原始列號']}："+t[pos:pos+180]); active['obs'][n]=old
         if fr: active['final']=fr
         if plain: active['plain']=plain
-        active['hard_closed']=bool(STOP.search(t) or RETURN.search(t) or NO_PRODUCTION.search(t) or END_SWITCH.search(t)); active['closed']=bool(active['hard_closed'] or (mark and mark[-1][1]=='OK'))
+        current_t=current_trial_text(t); active['hard_closed']=bool(STOP.search(current_t) or RETURN.search(current_t) or NO_PRODUCTION.search(current_t) or END_SWITCH.search(current_t)); active['closed']=bool(active['hard_closed'] or (mark and mark[-1][1]=='OK'))
         rows.append({'事件編號':active['id'],'原始列號':r['原始列號'],'工作表':source_sheet,'Source_File':r.get('Source_File',''),DATE:r[DATE],'開始時間':norm(r['開始時間']),'結束時間':norm(r['結束時間']),MIN:r[MIN],'計入試塗停機':not handover,'停機代號說明':r['停機代號說明'],REMARK:t,'PVF判定依據':' / '.join(evidence),'批號比對來源列號':', '.join(refs),'連結方式':('試塗交接' if handover else '次序/批號/代碼及時間相符' if link else '新事件候選')})
     # Order-level classification before analysis filters; ambiguous route changes marked, not guessed.
     multi_orders={e['order'] for e in events if e['order'] and e['multi']}
@@ -381,6 +424,10 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if not e['order']: flags.add('訂單號碼未確認')
         if order_type==MULTI and not e['pass'] and e['actual']!='單PASS': flags.add('PASS序號未確認')
         if not e['top']: flags.add('面漆代碼未確認')
+        reviewed_r13=any('R13人工審議' in f for f in flags)
+        if reviewed_r13:
+            # The header also contains a specification E:2.5, not a separate trial.
+            rr=e['rows'][-1]; obs[2]={'res':'NG','text':[f"Excel列{rr['原始列號']}："+rr[REMARK]],'inferred':True}; nmax=2
         lasttext=e['rows'][-1][REMARK]; first=obs.get(1,{}).get('res','')
         n=np.nan; lower=float(nmax) if nmax else np.nan; suggested=np.nan; method='待確認'; basis='無完整次數紀錄'; inferred_first=''
         last_marks=markers(lasttext)
@@ -420,8 +467,8 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 latest=obs[nmax].get('res','')
                 # Latest measured ordinal outranks an earlier generic summary.
                 if END_SWITCH.search(lasttext): final='NG'; production='推定退料'; final_basis='換色生產後續訂單；依現場規則推定退料及NG'
-                elif RETURN.search(lasttext): final='NG'; production='退料'; final_basis='備註明示留板/退料'
-                elif NO_PRODUCTION.search(lasttext): final=latest or 'NG'; production='暫緩投產' if '暫緩投產' in lasttext else '不投產'; final_basis='末次紀錄及生產指示'
+                elif RETURN.search(current_trial_text(lasttext)): final='NG'; production='退料'; final_basis='備註明示留板/退料'
+                elif NO_PRODUCTION.search(current_trial_text(lasttext)): final=latest or 'NG'; production='暫緩投產' if '暫緩投產' in lasttext else '不投產'; final_basis='末次紀錄及生產指示'
                 elif latest:
                     final=latest; final_basis='最後實際試塗紀錄；未見後續'
                     if final=='OK': production='可投產' if PRODUCTION_OK.search(lasttext) or APPROVAL.search(lasttext) else UNKNOWN
@@ -436,6 +483,8 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 n=np.nan; suggested=np.nan; method='待確認'; basis='原試塗與生產異常覆塗之事件歸屬待確認'; flags.add('試塗次數待確認')
                 if '暫緩投產' in lasttext: production='暫緩投產'
                 elif RETRY.search(lasttext): final=''; final_basis='原試塗與後續覆塗歸屬待確認'; flags.add('最終結果待確認')
+        if reviewed_r13 and nmax==2:
+            n=np.nan; suggested=2.; lower=2.; method='合理推定'; basis='R13人工審議：同日同訂單同批號，兩筆實際試塗；後續覆塗納入同事件'; first='NG'; final='NG'; production='暫緩投產'; final_basis='末筆試塗NG及暫緩投產'; flags.discard('最終結果待確認')
         # Preserve source row-to-attempt association for fault frequency (including unnumbered actual trials).
         for rr in rows:
             if rr['事件編號']==e['id']:
@@ -478,7 +527,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 start=r[DATE].value//60000000000+int(r['_clock']); end=r[DATE].value//60000000000+int(r['_end']); end+=1440 if end<start else 0; intervals.append((start,end))
         intervals.sort()
         if any(b[0]<a[1] for a,b in zip(intervals,intervals[1:])): downtime=np.nan; flags.add('停機區間重疊，需確認')
-        tags=[k for k,v in REASONS.items() if re.search(v,ts,re.I)]
+        tags=[k for k,v in REASONS.items() if re.search(v,current_trial_text(ts),re.I)]
         reason=' / '.join(tags)
         repeat='是' if (pd.notna(lower) and lower>=2) or (pd.notna(n) and n>=2) else ('否' if n==1 else UNKNOWN)
         result.append({'事件編號':e['id'],DATE:e['date'],'線別':'43CP','訂單號碼':e['order'],'訂單類型':order_type,'PASS類別':('第'+e['pass']+'PASS') if e['pass'] else ('單PASS' if e['actual']=='單PASS' else 'PASS待確認' if order_type==MULTI else '一般'), '底漆代碼':e['primer'],'面漆代碼':e['top'],'塗料批號':' / '.join(sorted(e['batches'])),'PVF判定依據':' / '.join(sorted(e['evidence'])),'實際試塗方式':e['actual'],'PASS變更':e['changed'],'試塗次數':n,'推定試塗次數':suggested,'推定首次結果':inferred_first,'次數判定方式':method,'次數判定依據':basis,'已知至少次數':lower,'首次試塗結果':first or UNKNOWN,'最終試塗結果':final or UNKNOWN,'生產判定':production,'最終結果判定依據':final_basis,'採用試塗次序':chosen or np.nan,'重複試塗':repeat,MIN:downtime,'異常標籤':reason,'主要異常':UNKNOWN,'調整方式':'','異常現象':'','異常原因':'','資料狀態':'待確認' if flags else '已確認','確認事項':'；'.join(sorted(flags)), '納入分析':True,'來源筆數':len(e['rows']),'原始列號':', '.join(str(r['原始列號']) for r in e['rows']),REMARK:ts})
@@ -518,6 +567,9 @@ def ensure_outcome_columns(d):
 
 def normalize_edits(d):
     d=ensure_outcome_columns(d).copy(); d[DATE]=d[DATE].map(parse_date)
+    for col in ('底漆代碼','面漆代碼'):
+        if col in d:
+            d[col]=d[col].map(lambda value:' / '.join(c.strip() for c in norm(value).split(' / ') if valid_material_code(c)))
     for c in ['試塗次數','已知至少次數',MIN]: d[c]=pd.to_numeric(d[c],errors='coerce')
     for c in ['試塗次數','已知至少次數']: d.loc[(d[c]<1)|(d[c]%1!=0),c]=np.nan
     d.loc[d[MIN]<0,MIN]=np.nan
@@ -584,7 +636,7 @@ def compare(d,phases,group=None):
             row.update({p:vals[p][k] for p in phases})
             for i,j in ([(0,1)] if len(phases)==2 else [(0,1),(1,2),(0,2)]):
                 x,y=vals[phases[i]][k],vals[phases[j]][k]; label=f'{phases[i]} → {phases[j]}'
-                row[label]=y-x if k in RATES and pd.notna(x) and pd.notna(y) else ((y-x)/x*100 if k in TIME and pd.notna(x) and pd.notna(y) and x!=0 else np.nan)
+                row[label+' 變化率 (%)']=relative_change(x,y) if k in RATES or k in TIME else np.nan
             result.append(row)
     return pd.DataFrame(result)
 
@@ -601,7 +653,7 @@ def paint_comparison(d,field,phases):
     rows=[]; d=d[d[field].fillna('').ne('')].copy(); d=d[~d[field].str.contains(' / ',regex=False,na=False)]
     for key,g in d.groupby(field):
         before,after=[metrics(g[g['改善階段']==p]) for p in [phases[0],phases[-1]]]; x=before[TIME[0]]; y=after[TIME[0]]
-        rows.append({field:key,'改善前案件數':before['試塗案件數'],'改善後案件數':after['試塗案件數'],'改善前首次結果確認件數':before['首次結果確認件數'],'改善後首次結果確認件數':after['首次結果確認件數'],'改善前有效停機紀錄件數':before['有效停機紀錄件數'],'改善後有效停機紀錄件數':after['有效停機紀錄件數'],'改善前首次合格率 (%)':before[RATES[0]],'改善後首次合格率 (%)':after[RATES[0]],'首次合格率變化 (pp)':after[RATES[0]]-before[RATES[0]],'改善前平均停機(min)':x,'改善後平均停機(min)':y,'平均停機改善率 (%)':(x-y)/x*100 if pd.notna(x) and x>0 else np.nan})
+        rows.append({field:key,'改善前案件數':before['試塗案件數'],'改善後案件數':after['試塗案件數'],'改善前首次結果確認件數':before['首次結果確認件數'],'改善後首次結果確認件數':after['首次結果確認件數'],'改善前有效停機紀錄件數':before['有效停機紀錄件數'],'改善後有效停機紀錄件數':after['有效停機紀錄件數'],'改善前首次合格率 (%)':before[RATES[0]],'改善後首次合格率 (%)':after[RATES[0]],'首次合格率變化率 (%)':relative_change(before[RATES[0]],after[RATES[0]]),'改善前平均停機(min)':x,'改善後平均停機(min)':y,'平均停機改善率 (%)':(x-y)/x*100 if pd.notna(x) and x>0 else np.nan})
     return pd.DataFrame(rows)
 
 # V18: independent extraction of documented abnormalities from every observed trial.
@@ -655,17 +707,11 @@ def layer_materials(event, source):
     """Explicit labels and nearest code/batch only; never assign front batch to rear."""
     pairs={l:set() for l in LAYERS}; codes={l:set() for l in LAYERS}
     for _,r in source.iterrows():
-        t=r[REMARK]; matches=list(PAINT.finditer(t))
-        for m in matches:
-            pre=t[max(0,m.start()-22):m.start()]
-            ls=list(LAYER_RE.finditer(pre)); layer=None
-            if ls and re.fullmatch(r'[\s:：/]*',pre[ls[-1].end():]): layer=layer_name(ls[-1].group())
-            elif m.group().upper().startswith('PNBP'): layer='底漆'
-            elif m.group().upper().startswith('PNB') and m.group().upper() in str(event.get('面漆代碼','')).split(' / '): layer='面漆'
-            if layer:
-                code=m.group().upper(); codes[layer].add(code)
+        t=r[REMARK]
+        for _,_,code,layer in material_mentions(t):
+            if layer in codes:
+                codes[layer].add(code)
                 pairs[layer].update(b for b,c in batch_pairs(t) if c==code)
-        # A rear paint with a batch remains rear, even if its exact layer is unknown.
     for layer,col in [('面漆','面漆代碼'),('底漆','底漆代碼')]:
         codes[layer].update(c for c in norm(event.get(col,'')).split(' / ') if c)
     return {l:(' / '.join(sorted(codes[l])),' / '.join(sorted(pairs[l]))) for l in LAYERS}
@@ -674,18 +720,9 @@ def layer_materials(event, source):
 def explicit_material_scope(text):
     """A paint declaration is evidence of the tested layer, not proof of material root cause."""
     layers=set(); unresolved=False
-    for m in PAINT.finditer(text):
-        pre=text[max(0,m.start()-26):m.start()]
-        ls=list(LAYER_RE.finditer(pre))
-        if ls and re.fullmatch(r'[\s:：/]*',pre[ls[-1].end():]):
-            lay=layer_name(ls[-1].group())
-            if lay in ('面漆','底漆','背底漆','背面漆'): layers.add(lay)
-            else: unresolved=True
-        elif m.group().upper().startswith('PNBP'):
-            layers.add('底漆')
-        else:
-            # An unlabelled additional code might refer to another layer.
-            unresolved=True
+    for _,_,_,lay in material_mentions(text):
+        if lay in ('面漆','底漆','背底漆','背面漆'): layers.add(lay)
+        else: unresolved=True
     return layers,unresolved
 
 
@@ -731,7 +768,7 @@ def extract_faults(events, links, detail=None):
         for _,r in src.iterrows():
             if not bool(r.get('計入試塗停機',True)): continue
             scope_layer=single_trial_layer(r[REMARK],materials,src)
-            for n,segment0 in fault_segments(r[REMARK]):
+            for n,segment0 in fault_segments(current_trial_text(r[REMARK])):
                 if n is None and pd.notna(r.get('推定試塗序次')): n=int(r['推定試塗序次'])
                 segment=re.sub(r'試塗\s*\([^)]*\)', '', segment0, flags=re.I)
                 segment=re.sub(r'因第\s*\d+\s*pass[^。\n)]*', '', segment, flags=re.I)
@@ -860,7 +897,7 @@ def fault_summary(rt,phases):
             a=g[g['改善階段'].eq(p)].iloc[0]; v=a['異常發生率 (%)']; rates[p]=v
             rec[p]=f'{fmt(v)}% ({int(a["異常案件數"])}/{int(a["可判定案件數"])})' if pd.notna(v) else '—'
         for i,j in ([(0,1)] if len(phases)==2 else [(0,1),(1,2),(0,2)]):
-            rec[f'{phases[i]}→{phases[j]} (pp)']=rates[phases[j]]-rates[phases[i]]
+            rec[f'{phases[i]}→{phases[j]} 變化率 (%)']=change_text(rates[phases[i]],rates[phases[j]])
         rows.append(rec)
     return pd.DataFrame(rows)
 
@@ -872,7 +909,7 @@ def task5_summary(events, faults, assess, phases=()):
     """One management table: event counts, comparable layer-specific phase rates."""
     ids=set(events['事件編號'])
     f=faults[faults['事件編號'].isin(ids)].copy()
-    cols=['異常塗層','異常項目','異常案件數','已定位異常次數','次序待確認紀錄數']+list(phases or ['整體期間'])+(['每百次頻率變化','整體變化 (pp)'] if len(phases)>1 else [])
+    cols=['異常塗層','異常項目','異常案件數','已定位異常次數','次序待確認紀錄數']+list(phases or ['整體期間'])+(['每百次頻率變化率 (%)','整體變化率 (%)'] if len(phases)>1 else [])
     rt=fault_comparison(events,f,assess,phases) if phases else fault_comparison(events.assign(改善階段='整體期間'),f,assess,['整體期間'])
     out=[]
     for (layer,cat),g in rt.groupby(['異常塗層','異常內容'],sort=False):
@@ -882,8 +919,8 @@ def task5_summary(events, faults, assess, phases=()):
         for phase in phases or ['整體期間']:
             r=g[g['改善階段'].eq(phase)].iloc[0]; v=r['異常發生率 (%)']; rates.append(v)
             row[phase]=(f'{fmt(v)}% ({int(r["異常案件數"])}/{int(r["可判定案件數"])})' if pd.notna(v) else '—')+f'｜{int(r["已定位異常次數"])}次'+(f'；待核{int(r["次序待確認紀錄數"])}筆' if r['次序待確認紀錄數'] else '')
-        if len(phases)>1: row['每百次頻率變化']=g.set_index('改善階段').loc[phases[-1],'每百次試塗異常紀錄次數']-g.set_index('改善階段').loc[phases[0],'每百次試塗異常紀錄次數']
-        if len(phases)>1: row['整體變化 (pp)']=round(rates[-1]-rates[0],2) if pd.notna(rates[-1]) and pd.notna(rates[0]) else np.nan
+        if len(phases)>1: row['每百次頻率變化率 (%)']=change_text(g.set_index('改善階段').loc[phases[0],'每百次試塗異常紀錄次數'],g.set_index('改善階段').loc[phases[-1],'每百次試塗異常紀錄次數'])
+        if len(phases)>1: row['整體變化率 (%)']=change_text(rates[0],rates[-1])
         out.append(row)
     table=pd.DataFrame(out,columns=cols)
     if not table.empty:
@@ -1393,7 +1430,7 @@ METHODS=pd.DataFrame([
  ('因果及處置','僅擷取原文導致／造成等關係；同段處置供追溯，不推論原料根因。'),
  ('無法確認塗層及製程','無可靠塗層評估分母，不計層別案件紀錄率；仍列次數、每百次試塗異常紀錄次數及待核紀錄。'),
  ('Pareto','已知試塗次序之同事件、同次序、同層、同類異常去重；各類次數／總次數，累積至100%。'),
- ('改善判定','率差用百分點，時間用分鐘；僅描述前後觀察差異。各比較端有效樣本少於5件標註樣本少；5件為提示門檻非統計顯著性；前後層別可評估占全部案件比例差異達20個百分點時另提示，非顯著性檢定。'),
+ ('改善判定','變化率=(後-前)/前×100%；前期0不計相對變化。比例採雙側Fisher精確檢定（p≤0.05），Newcombe-Wilson 95%差值區間；10個百分點為暫定實務門檻。時間採Mann–Whitney U分布檢定及4000次Bootstrap平均/中位數差值區間，最大值僅描述。每百次頻率僅描述（同事件內試塗非獨立）。多項比較未校正，結果為探索性，不能證明因果。'),
  ('比較限制','日期分段不是因果證據；一般／多PASS分開，仍需核對各PASS、色號及資料完整度。空白不視為0。'),
 ],columns=['指標','計算及判定方式'])
 
@@ -1410,13 +1447,6 @@ def quality_evidence(events, links, faults, old_assess):
         declarations=set(); assessed=set()
         for t in src[REMARK]:
             layers,_=explicit_material_scope(t)
-            # Bare front paint codes in a trial header are also evidence of the evaluated material.
-            # A code labelled as rear paint must not become front paint.
-            for m in PAINT.finditer(t):
-                code=m.group().upper(); pre=t[max(0,m.start()-26):m.start()]; ls=list(LAYER_RE.finditer(pre))
-                if ls and re.fullmatch(r'[\s:：/]*',pre[ls[-1].end():]): continue
-                if code.startswith('PNBP'): layers.add('底漆')
-                elif code in norm(e.get('面漆代碼','')).split(' / '): layers.add('面漆')
             declarations.update(layers)
             # Explicit declaration plus observed result/check, not a material mention alone.
             check=bool(re.search(r'確認.{0,45}(?:色差|膜厚|光澤|表面品質)|(?:色差|膜厚|光澤|表面品質).{0,12}(?:OK|NG|合格|不符)|(?:總膜厚|膜厚)\s*[:：]?\s*\d|(?:E|ΔE)\s*[:：]\s*-?\d|試塗(?:最終)?結果\s*[:：]?\s*(?:OK|NG)',t,re.I))
@@ -1435,12 +1465,59 @@ def quality_evidence(events, links, faults, old_assess):
             rows.append({'事件編號':eid,'異常塗層':layer,'可判定':bool(reasons),'評估依據':'；'.join(reasons),'有記錄異常':layer in found,'有塗層宣告':layer in declarations})
     return pd.DataFrame(rows,columns=['事件編號','異常塗層','可判定','評估依據','有記錄異常','有塗層宣告'])
 
+def relative_change(a,b):
+    if pd.isna(a) or pd.isna(b): return np.nan
+    if a==0: return 0. if b==0 else np.nan
+    return 100*(b-a)/a
+
+def change_text(a,b):
+    if pd.isna(a) or pd.isna(b): return '—'
+    if a==0 and b!=0: return '由0新增（不適用%）'
+    return f'{relative_change(a,b):+.2f}%'
+
 def verdict(a,b,na,nb,better='down'):
     if pd.isna(a) or pd.isna(b) or not na or not nb: return '資料不足，無法判定'
-    delta=b-a
-    status='持平' if abs(delta)<1e-9 else ('呈改善趨勢' if (delta<0 if better=='down' else delta>0) else '未見改善（上升）' if better=='down' else '未見改善（下降）')
+    delta=(b-a)*(1 if better=='up' else -1)
+    return ('觀察值持平' if abs(delta)<1e-9 else '觀察改善方向，尚待驗證' if delta>0 else '觀察不利方向，尚待驗證')+('；樣本少' if min(na,nb)<5 else '')
+
+def wilson(k,n):
+    z=1.959963984540054; p=k/n; den=1+z*z/n
+    mid=(p+z*z/(2*n))/den; half=z*np.sqrt(p*(1-p)/n+z*z/(4*n*n))/den
+    return max(0.,mid-half),min(1.,mid+half)
+
+def proportion_test(a,b,na,nb,better='down'):
+    from scipy.stats import fisher_exact
+    if pd.isna(a) or pd.isna(b) or not na or not nb: return '資料不足，無法判定',np.nan,np.nan,np.nan
+    na,nb=int(na),int(nb); ka,kb=round(a*na/100),round(b*nb/100)
+    pa,pb=ka/na,kb/nb; la,ua=wilson(ka,na); lb,ub=wilson(kb,nb)
+    diff=pb-pa; lo=diff-np.hypot(pb-lb,ua-pa); hi=diff+np.hypot(ub-pb,pa-la)
+    pv=float(fisher_exact([[ka,na-ka],[kb,nb-kb]],alternative='two-sided').pvalue)
+    favorable=100*diff*(1 if better=='up' else -1)
+    if pv<=.05:
+        status=('改善差異明確' if favorable>0 else '不利差異明確')+('；實務幅度較小' if abs(favorable)<10 else '')
+    elif abs(favorable)>=10: status='呈改善趨勢，尚待驗證' if favorable>0 else '呈不利趨勢，尚待驗證'
+    else: status='差異不明確'
     if min(na,nb)<5: status+='；樣本少'
-    return status
+    return status,pv,100*lo,100*hi
+
+def duration_test(g,p,q,key):
+    from scipy.stats import mannwhitneyu
+    x=g.loc[g['改善階段'].eq(p),MIN].dropna().to_numpy(float); y=g.loc[g['改善階段'].eq(q),MIN].dropna().to_numpy(float)
+    if not len(x) or not len(y): return '資料不足，無法判定',np.nan,np.nan,np.nan
+    if key==TIME[2]: return '極值僅供參考（受樣本數影響）',np.nan,np.nan,np.nan
+    stat=np.mean if key==TIME[0] else np.median
+    if min(len(x),len(y))<2: return '樣本不足，僅供觀察',np.nan,np.nan,np.nan
+    rng=np.random.default_rng(310); n=4000
+    dx=stat(x[rng.integers(len(x),size=(n,len(x)))],axis=1); dy=stat(y[rng.integers(len(y),size=(n,len(y)))],axis=1)
+    lo,hi=np.quantile(dy-dx,[.025,.975]); pv=float(mannwhitneyu(x,y,alternative='two-sided').pvalue)
+    delta=stat(y)-stat(x)
+    status=('縮短趨勢，尚待驗證' if delta<0 else '延長趨勢，尚待驗證' if delta>0 else '觀察值持平')
+    if lo>0 or hi<0: status='縮短（Bootstrap區間未跨0）' if hi<0 else '延長（Bootstrap區間未跨0）'
+    if min(len(x),len(y))<5: status+='；樣本少'
+    return status,pv,float(lo),float(hi)
+
+def efficiency_test(g,p,q,key,a,b,na,nb,better):
+    return duration_test(g,p,q,key) if key in TIME else proportion_test(a,b,na,nb,better)
 
 def rate_text(v,n,k=None):
     if pd.isna(v) or not n: return '—'
@@ -1459,26 +1536,26 @@ def efficiency_table(g,phases):
     specs += [('重複試塗率',RATES[1],'重複試塗確認件數','down'),('首次試塗合格率',RATES[0],'首次結果確認件數','up'),('最終合格率','試塗最終合格率 (%)','最終結果確認件數','up'),('退料率','試塗退料率 (%)','退料判定確認件數','down'),('總停機時間 (hr)','總停機時間 (hr)',None,None)]
     specs += [(k,k,'有效停機紀錄件數','down') for k in TIME]
     for title,key,den,direction in specs:
-        row={'評估項目':title}; israte=key in RATES
+        row={'評估項目':title}; israte=key in RATES or key in ['試塗最終合格率 (%)','試塗退料率 (%)'] or key.endswith('比例 (%)')
         for p,m in vals.items():
             v=m[key]; n=m[den] if den else 0
             row[p]=rate_text(v,n) if israte else (fmt(v)+(f' ({n}件)' if den and pd.notna(v) else '') if m['試塗案件數'] else '—')
         a,b=vals[phases[0]],vals[phases[-1]]
         if direction:
             av,bv=a[key],b[key]; diff=bv-av
-            row['首末變化']=('—' if pd.isna(diff) else f'{diff:+.2f} '+('pp' if israte else 'min'))
-            row['首末評估']=verdict(av,bv,a[den],b[den],direction)
-        else: row.update({'首末變化':'—','首末評估':'—'})
+            row['首末變化率 (%)']=change_text(av,bv)
+            row['首末評估']=efficiency_test(g,phases[0],phases[-1],key,av,bv,a[den],b[den],direction)[0]
+        else: row.update({'首末變化率 (%)':'—','首末評估':'—'})
         rows.append(row)
     return pd.DataFrame(rows)
 
 def efficiency_findings(g,phases,typ):
     vals=phase_metrics(g,phases); rows=[]
-    for name,key,den,better in [('重複試塗率',RATES[1],'重複試塗確認件數','down'),('首次合格率',RATES[0],'首次結果確認件數','up'),('平均停機時間',TIME[0],'有效停機紀錄件數','down'),('停機時間中位數',TIME[1],'有效停機紀錄件數','down'),('最長停機時間',TIME[2],'有效停機紀錄件數','down')]:
+    for name,key,den,better in [('重複試塗率',RATES[1],'重複試塗確認件數','down'),('首次合格率',RATES[0],'首次結果確認件數','up'),('最終合格率','試塗最終合格率 (%)','最終結果確認件數','up'),('退料率','試塗退料率 (%)','退料判定確認件數','down'),('平均停機時間',TIME[0],'有效停機紀錄件數','down'),('停機時間中位數',TIME[1],'有效停機紀錄件數','down'),('最長停機時間',TIME[2],'有效停機紀錄件數','down')]:
         for i,j in ([(0,1),(1,2),(0,2)] if len(phases)==3 else [(0,1)]):
-            p,q=phases[i],phases[j]; a,b=vals[p],vals[q]; va,vb=a[key],b[key]; na,nb=a[den],b[den]; status=verdict(va,vb,na,nb,better)
-            show=lambda v,n: rate_text(v,n) if key in RATES else ('—' if pd.isna(v) else f'{fmt(v)}分鐘 ({n}件)')
-            rows.append({'訂單類型':typ,'評估項目':name,'比較階段':p+' → '+q,'前期':show(va,na),'後期':show(vb,nb),'初步判定':status,'說明':f'{name}：{show(va,na)} → {show(vb,nb)}，{status}。'})
+            p,q=phases[i],phases[j]; a,b=vals[p],vals[q]; va,vb=a[key],b[key]; na,nb=a[den],b[den]; status,pv,lo,hi=efficiency_test(g,p,q,key,va,vb,na,nb,better)
+            show=lambda v,n: rate_text(v,n) if key not in TIME else ('—' if pd.isna(v) else f'{fmt(v)}分鐘 ({n}件)')
+            rows.append({'訂單類型':typ,'評估項目':name,'比較階段':p+' → '+q,'前期':show(va,na),'後期':show(vb,nb),'變化率 (%)':change_text(va,vb),'p-value':pv,'差值95%CI下限':lo,'差值95%CI上限':hi,'檢定方法':'Mann–Whitney U（分布）；Bootstrap差值區間（分鐘）' if key in TIME and key!=TIME[2] else '極值描述' if key in TIME else 'Fisher exact；Newcombe-Wilson差值區間（百分點）','初步判定':status,'說明':f'{name}：{show(va,na)} → {show(vb,nb)}，{status}。'})
     return pd.DataFrame(rows)
 
 def efficiency_figs(g,phases,typ):
@@ -1496,8 +1573,8 @@ def efficiency_figs(g,phases,typ):
     return {typ+' 改善前後試塗次數比較':f,typ+' 改善前後停機時間比較':t}
 
 def quality_verdict(a,b):
-    status=verdict(a['異常發生率 (%)'],b['異常發生率 (%)'],a['可判定案件數'],b['可判定案件數'])
-    status=status.replace('呈改善趨勢','異常紀錄率下降（初步改善）').replace('未見改善（上升）','未見改善（紀錄率上升）').replace('持平','紀錄率持平')
+    status=proportion_test(a['異常發生率 (%)'],b['異常發生率 (%)'],a['可判定案件數'],b['可判定案件數'])[0]
+    status=status.replace('改善差異明確','紀錄率下降差異明確').replace('不利差異明確','紀錄率上升差異明確')
     if a['全部案件數'] and b['全部案件數'] and a['可判定案件數'] and b['可判定案件數']:
         ca=a['可判定案件數']/a['全部案件數']; cb=b['可判定案件數']/b['全部案件數']
         if abs(ca-cb)>=.2: status+='；評估涵蓋率差異大'
@@ -1509,7 +1586,7 @@ def quality_summary_v25(g,faults,assess,phases):
         sub=rt[rt['異常塗層'].eq(r['異常塗層'])&rt['異常內容'].eq(r['異常項目'])].set_index('改善階段'); row=r.to_dict()
         a,b=sub.loc[phases[0]],sub.loc[phases[-1]]
         row['改善判定']=quality_verdict(a,b)
-        row['頻率判定']=verdict(a['每百次試塗異常紀錄次數'],b['每百次試塗異常紀錄次數'],a['已知次數案件數'],b['已知次數案件數']).replace('呈改善趨勢','紀錄頻率下降').replace('未見改善（上升）','紀錄頻率上升')
+        row['頻率判定']=verdict(a['每百次試塗異常紀錄次數'],b['每百次試塗異常紀錄次數'],a['已知次數案件數'],b['已知次數案件數']).replace('觀察改善方向，尚待驗證','紀錄頻率下降（僅描述）').replace('觀察不利方向，尚待驗證','紀錄頻率上升（僅描述）')
         rows.append(row)
     out=pd.DataFrame(rows,columns=[*summary.columns,'改善判定','頻率判定']); return out,rt
 
@@ -1519,12 +1596,12 @@ def quality_findings(rt,phases,typ):
         a=g.set_index('改善階段')
         for i,j in ([(0,1),(1,2),(0,2)] if len(phases)==3 else [(0,1)]):
             p,q=phases[i],phases[j]; x,y=a.loc[p],a.loc[q]; vx,vy=x['異常發生率 (%)'],y['異常發生率 (%)']; nx,ny=x['可判定案件數'],y['可判定案件數']; status=quality_verdict(x,y)
-            fx,fy=x['每百次試塗異常紀錄次數'],y['每百次試塗異常紀錄次數']; fs=verdict(fx,fy,x['已知次數案件數'],y['已知次數案件數']).replace('呈改善趨勢','紀錄頻率下降').replace('未見改善（上升）','紀錄頻率上升')
+            fx,fy=x['每百次試塗異常紀錄次數'],y['每百次試塗異常紀錄次數']; fs=verdict(fx,fy,x['已知次數案件數'],y['已知次數案件數']).replace('觀察改善方向，尚待驗證','紀錄頻率下降（僅描述）').replace('觀察不利方向，尚待驗證','紀錄頻率上升（僅描述）')
             if x['全部案件數'] and y['全部案件數'] and abs(x['已知次數案件數']/x['全部案件數']-y['已知次數案件數']/y['全部案件數'])>=.2: fs+='；已知次數涵蓋率差異大'
             freq_note=f'每百次紀錄頻率：{fmt(fx)} → {fmt(fy)}，{fs}。'
             xx=rate_text(vx,nx,x['異常案件數'])+f'｜{int(x["已定位異常次數"])}次；待核{int(x["次序待確認紀錄數"])}筆'; yy=rate_text(vy,ny,y['異常案件數'])+f'｜{int(y["已定位異常次數"])}次；待核{int(y["次序待確認紀錄數"])}筆'
-            rows.append({'訂單類型':typ,'塗層':layer,'異常項目':cat,'比較階段':p+' → '+q,'前期':xx,'後期':yy,'變化(pp)':vy-vx,'每百次頻率前期':fx,'每百次頻率後期':fy,'每百次頻率判定':fs,'初步判定':status,'說明':f'{layer}{cat}：{xx} → {yy}，{status}。{freq_note}'})
-    return pd.DataFrame(rows,columns=['訂單類型','塗層','異常項目','比較階段','前期','後期','變化(pp)','每百次頻率前期','每百次頻率後期','每百次頻率判定','初步判定','說明'])
+            rows.append({'訂單類型':typ,'塗層':layer,'異常項目':cat,'比較階段':p+' → '+q,'前期':xx,'後期':yy,'變化率 (%)':change_text(vx,vy),'p-value':proportion_test(vx,vy,nx,ny)[1],'每百次頻率前期':fx,'每百次頻率後期':fy,'每百次頻率判定':fs,'初步判定':status,'說明':f'{layer}{cat}：{xx} → {yy}，{status}。{freq_note}'})
+    return pd.DataFrame(rows,columns=['訂單類型','塗層','異常項目','比較階段','前期','後期','變化率 (%)','p-value','每百次頻率前期','每百次頻率後期','每百次頻率判定','初步判定','說明'])
 
 def layer_coverage(g,assess,phases):
     rows=[]
@@ -1785,7 +1862,7 @@ def main():
     scope_note=f'{chart_type}｜改善階段：'+'；'.join(f'{p} {w[0]}～{w[1]}' for p,w in zip(phases,windows))
     if page==pages[1]:
         st.header('Task 2｜試塗效率改善分析'); st.caption(scope_note)
-        st.subheader('改善前後試塗效率比較'); show_table('效率比較',chosen['et']); st.caption('比例標示分子／有效分母，時間標示有效件數；—為無資料。已知總次數及總停機時間受案件數影響，不直接判定改善。')
+        st.subheader('改善前後試塗效率比較'); show_table('效率比較',chosen['et']); st.caption('比例標示分子／有效分母，時間標示有效件數；—為無資料。已知總次數及總停機時間受案件數影響，不直接判定改善。首末變化為相對變化率(%)；Fisher及時間檢定詳見各階段逐項比較。')
         for name,fig in chosen['fset'].items(): show_fig(name,fig)
         st.subheader('各階段改善評估'); display_comments(comments(chosen['ef']))
         with st.expander('各階段逐項比較（A→B、B→C、A→C）'):
@@ -1826,7 +1903,7 @@ def main():
     elif page==pages[3]:
         st.header('Task 4｜改善成效與結論'); st.caption(scope_note)
         st.subheader('改善成效追蹤表'); show_table('改善成效追蹤表',chosen['conclusion'].drop(columns='訂單類型'))
-        st.caption('初步判定為描述性比較；樣本少於5件、資料不足或製程組成改變皆須核對。')
+        st.caption('比例採Fisher精確檢定；時間採Bootstrap差值區間及Mann–Whitney U。每百次頻率及最大值僅描述；結果為探索性，須核對資料與製程組成。')
         with st.expander('全部訂單類型結論（選用）'):
             st.dataframe(allc,hide_index=True,use_container_width=True)
         st.caption('沒有異常紀錄不等於沒有問題；比較前後資料品質及PASS、色號組成，才能進一步驗證塗料改善效果。')
@@ -1843,7 +1920,8 @@ def main():
                     sections.append((typ+'｜試塗次數與停機時間',r['et'],comments(r['ef'],True),list(r['fset'])))
                     sections.append((typ+'｜各塗層與製程品質改善',r['qt'],[caution,*comments(r['qf'],True)],[n for n in r['qset'] if '異常紀錄率' not in n]))
                     sections.append((typ+'｜塗層評估資料涵蓋情況',r['cv'],['各階段可評估件數與異常紀錄率的分母一致；評估涵蓋率不同可能影響比較。'],[]))
-                    sections.append((typ+'｜改善成效與結論',r['conclusion'].drop(columns='訂單類型'),['結論僅為觀察趨勢；須驗證資料及製程組成。'],[]))
+                    sections.append((typ+'｜統計檢定明細',r['ef'].drop(columns=['訂單類型','說明']),['比例差值區間單位為百分點，時間差值區間為分鐘；管理表使用相對變化率%。'],[]))
+                    sections.append((typ+'｜改善成效與結論',r['conclusion'].drop(columns='訂單類型'),['統計比較為探索性；多項比較未校正，須驗證資料及製程組成。'],[]))
                 word_figs=dict(report_figs)
                 for typ in results:
                     _, extra=trend_figures(d,overall,period,typ,phases,windows)
