@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V37.0'
+APP_VERSION='V38.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1947,7 +1947,7 @@ def main():
     if config_error: st.warning(config_error)
     if store['error']: st.warning(store['error'])
     if remote and pending_sync: st.warning(f'尚有 {len(pending_sync)} 件人工確認未同步。')
-    if not remote: st.sidebar.caption('人工確認：備份模式（未設定線上資料庫）')
+    if not remote: st.sidebar.caption('人工確認：暫存模式（尚未設定永久儲存）')
     else: st.sidebar.caption('人工確認：線上資料庫' + ('（待同步）' if pending_sync else ''))
     if page==pages[0]:
         st.header('Task 1｜資料擷取與確認')
@@ -1957,32 +1957,17 @@ def main():
             st.caption("僅顯示PVF試塗案件及其來源紀錄；PVF其他待核對紀錄不計入統計。含覆塗、試製或特殊核准者仍須確認。")
             st.info('分析工作表：'+sheet+'｜'+source_mode)
             st.caption('依PVF、PNB、批號及關聯紀錄自動辨識；符合單次或再試次數推定條件者自動納入次數KPI（保留判定依據）；合併及PASS變更需核對；交接時間不計入試塗停機。')
-        with st.expander('人工確認紀錄管理',expanded=True):
-            active=sum(bool(records.get(k,{}).get('fields') or records.get(k,{}).get('confirmed')) for k in keys.values())
-            st.caption(f'本次資料已套用人工確認／修正：{active} 件。原始Excel不變。來源內容或事件合併範圍改變時不自動套用。')
-            if remote:
-                st.caption('已設定線上儲存；儲存按鈕成功後，下次上傳相同來源會自動套用。')
-                if st.button('重新讀取線上確認紀錄'):
-                    try:
-                        loaded=remote.load(keys.values())
-                        for k in keys.values():
-                            if k not in pending_sync: records.pop(k,None)
-                        records.update({k:v for k,v in loaded.items() if k not in pending_sync}); store['error']=''; store['loaded'].add(key); refresh_review(); st.rerun()
-                    except Exception: st.error('讀取失敗；保留本次資料。')
-                if pending_sync and st.button('重試同步人工確認紀錄'):
-                    sync_review(); st.rerun()
-            else: st.info('未設定線上資料庫：請下載確認備份，下次上傳原始Excel後匯入備份。關閉或重啟App後，未備份的修正可能遺失。')
-            backup=st.file_uploader('匯入歷史人工確認備份（JSON）',type=['json'],key='review_backup_upload_'+key)
-            if backup is not None and st.button('套用備份（同來源紀錄）',disabled=bool(remote and key not in store['loaded'])):
-                try:
-                    imported=review_read_backup(backup.getvalue(),namespace)
-                    # Explicit import only; do not silently overwrite a newer saved correction.
-                    applicable={k:v for k,v in imported.items() if k in set(keys.values()) and (k not in records or v.get('updated_at','')>records[k].get('updated_at',''))}
-                    persist_updates(applicable); refresh_review(); st.session_state['review_notice']=f'已匯入 {len(applicable)} 件；未匹配或較舊紀錄不覆蓋。'; st.rerun()
-                except Exception as ex: st.error('備份匯入失敗：'+str(ex))
-            st.download_button('下載人工確認備份 JSON',review_backup(records,namespace),'PVF_人工確認紀錄.json',mime='application/json')
-            if len(keys)<len(events): st.warning('部分來源紀錄無法唯一識別；不會自動儲存或套用，請核對原始資料。')
-        if st.session_state.get('review_notice'): st.info(st.session_state.pop('review_notice'))
+        active=sum(bool(records.get(k,{}).get('fields') or records.get(k,{}).get('confirmed')) for k in keys.values())
+        st.caption(f'已套用人工確認／修正：{active} 件｜原始Excel不變。')
+        if remote and key in store['loaded'] and not pending_sync:
+            st.success('永久儲存已連線：直接修改下方表格並按儲存，下次載入相同來源時自動套用。')
+        elif remote:
+            st.warning('永久儲存尚未同步，請於進階管理重新讀取或重試同步。')
+        else:
+            st.warning('目前僅暫存於本次工作階段。管理員須一次設定線上資料庫，才能關閉App後自動還原；未設定時可使用進階備份。')
+        if len(keys)<len(events): st.warning('部分來源紀錄無法唯一識別；不會自動儲存或套用，請核對原始資料。')
+        if st.session_state.get('review_notice'):
+            notice=st.session_state.pop('review_notice'); (st.success if notice.startswith('永久儲存成功') else st.info)(notice)
         edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
         statuses=['OK','NG','特採','特採待確認',UNKNOWN]
         cfg={'事件編號':st.column_config.TextColumn(disabled=True),'線別':st.column_config.TextColumn(disabled=True),'原始列號':st.column_config.TextColumn(disabled=True),REMARK:st.column_config.TextColumn(disabled=True,width='large'),'來源筆數':st.column_config.NumberColumn(disabled=True),'試塗次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),'已知至少次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),MIN:st.column_config.NumberColumn(min_value=0,format='%.2f'),'首次試塗結果':st.column_config.SelectboxColumn(options=statuses),'最終試塗結果':st.column_config.SelectboxColumn(options=statuses),'生產判定':st.column_config.SelectboxColumn(options=['可投產','不投產','退料','推定退料','暫緩投產','特採投產','特採待確認',UNKNOWN]),'最終結果判定依據':st.column_config.TextColumn(disabled=True,width='large'),'訂單類型':st.column_config.SelectboxColumn(options=[NORMAL,MULTI]),'資料狀態':st.column_config.SelectboxColumn(options=['已確認','待確認']),'主要異常':st.column_config.SelectboxColumn(options=[UNKNOWN,*REASONS.keys(),'其他']),'納入分析':st.column_config.CheckboxColumn(),'重複試塗':st.column_config.TextColumn(disabled=True)}
@@ -2000,6 +1985,7 @@ def main():
             readonly=['已知至少次數','次數判定依據','原始列號',REMARK]
             edited_pending=st.data_editor(pending_view,column_order=[*EVENT_MAIN_COLUMNS,REVIEW_STATUS,'人工確認',*readonly],column_config={**cfg,'已知至少次數':st.column_config.NumberColumn(disabled=True),'次數判定依據':st.column_config.TextColumn(disabled=True,width='large')},hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_pending_'+key+'_'+str(st.session_state['editor_version']))
             saved=st.form_submit_button('儲存人工確認及修正',type='primary',disabled=bool(remote and key not in store['loaded']))
+            st.caption('直接修改表格後按此按鈕；不需要另外上傳修正檔案。')
         if saved:
             merged=edit.set_index('事件編號',drop=False).copy()
             for supplied in [edited_confirmed,edited_pending]:
@@ -2011,9 +1997,32 @@ def main():
                 updates,conflicts=review_changes(edit,edited,keys,records)
                 ok=persist_updates(updates) if updates else False
                 refresh_review()
-                st.session_state['review_notice']=f'本次儲存 {len(updates)} 件。'+('已同步線上資料庫。' if ok else '請下載備份；尚未完成線上同步。' if updates else '無新增修正。')+(' 無法唯一識別，未儲存：'+', '.join(conflicts) if conflicts else '')
+                st.session_state['review_notice']=(f'永久儲存成功：{len(updates)} 件，下次載入時自動套用。' if ok else f'本次工作階段已套用 {len(updates)} 件，尚未永久儲存。' if updates else '無新增修正。')+(' 無法唯一識別，未儲存：'+', '.join(conflicts) if conflicts else '')
                 st.rerun()
             except ValueError as ex: st.error(str(ex))
+        with st.expander('進階管理｜連線、備份與還原（選用）',expanded=False):
+            st.caption('正常使用不需匯入JSON。線上儲存已設定時，修正會自動保留；備份僅供必要時使用。')
+            if remote:
+                if st.button('重新讀取線上確認紀錄'):
+                    try:
+                        loaded=remote.load(keys.values())
+                        for k in keys.values():
+                            if k not in pending_sync: records.pop(k,None)
+                        records.update({k:v for k,v in loaded.items() if k not in pending_sync}); store['error']=''; store['loaded'].add(key); refresh_review(); st.rerun()
+                    except Exception: st.error('讀取失敗；保留本次資料。')
+                if pending_sync and st.button('重試同步人工確認紀錄'):
+                    if sync_review(): st.session_state['review_notice']='永久儲存成功：待同步紀錄已儲存。'
+                    st.rerun()
+            else:
+                st.caption('管理員設定：請參考專案 README、supabase_setup.sql 與 secrets.example.toml。')
+            backup=st.file_uploader('匯入歷史人工確認備份（JSON，選用）',type=['json'],key='review_backup_upload_'+key)
+            if backup is not None and st.button('套用備份（同來源紀錄）',disabled=bool(remote and key not in store['loaded'])):
+                try:
+                    imported=review_read_backup(backup.getvalue(),namespace)
+                    applicable={k:v for k,v in imported.items() if k in set(keys.values()) and (k not in records or v.get('updated_at','')>records[k].get('updated_at',''))}
+                    ok=persist_updates(applicable); refresh_review(); st.session_state['review_notice']=f'已匯入 {len(applicable)} 件；'+('已永久儲存。' if ok else '目前僅工作階段暫存。')+' 未匹配或較舊紀錄不覆蓋。'; st.rerun()
+                except Exception as ex: st.error('備份匯入失敗：'+str(ex))
+            st.download_button('下載人工確認備份 JSON',review_backup(records,namespace),'PVF_人工確認紀錄.json',mime='application/json')
         with st.expander('完整稽核與原始紀錄（需要時查看）',expanded=False):
             ed=normalize_edits(st.session_state['edited']);
             cov=metrics(ed); st.dataframe(pd.DataFrame([{'資料項目':'試塗次數','有效件數':cov['試塗次數確認件數']},{'資料項目':'首次結果','有效件數':cov['首次結果確認件數']},{'資料項目':'最終結果','有效件數':cov['最終結果確認件數']},{'資料項目':'退料判定','有效件數':cov['退料判定確認件數']},{'資料項目':'重複試塗','有效件數':cov['重複試塗確認件數']},{'資料項目':'停機時間','有效件數':cov['有效停機紀錄件數']}]).assign(總案件=len(ed)),hide_index=True)
