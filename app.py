@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V35.0'
+APP_VERSION='V36.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -141,6 +141,12 @@ def markers(t):
                 if len(set(x.upper() for x in statuses))==1: result=statuses[0].upper()
         if not result and re.search(r'膜厚(?:過高|過低|不足)|色差(?:過大|超規)|表面(?:樣態|品質)(?:不佳|NG)',head,re.I) and RETRY.search(head): result='NG'
         out.append((n,result,m.start()))
+    if len(out)>=3:
+        first=out[0]; later=out[1:]
+        # 第六次試塗結果:OK in a header is not a sixth measurement before 試1..試4.
+        head=t[first[2]:later[0][2]]
+        if re.match(r'第\s*(?:'+NUM+r')\s*次\s*試塗結果',head,re.I) and len({n for n,_,_ in later})>=2 and first[0]>later[0][0] and not measured(head):
+            out=later
     return out
 
 def generic_result(t):
@@ -162,6 +168,7 @@ def generic_result(t):
 def single_measurement_set(t):
     """One measurement set, including explicitly documented front/back measurements."""
     if not re.search(r'(?:色差\s*)?E\s*[:=]|膜厚\s*[:]?\s*\d|光澤\s*[:]?\s*\d',t,re.I): return False
+    t=re.sub(r'(?:上限|下限|規範|標準)\s*E\s*[:=]\s*\d+(?:\.\d+)?', '',t,flags=re.I)
     e_count=len(re.findall(r'(?<![A-Z])E\s*[:=]',t,re.I))
     if e_count<=1: return True
     if e_count!=2: return False
@@ -347,6 +354,11 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if selected_pvf and not other and not evidence and (trial_text or trial_kind or cont):
             evidence.append('指定PVF工作表')
             identified.setdefault('指定PVF工作表',0); identified['指定PVF工作表']+=1
+        # A quality inspection/recap is not another physical trial. Keep source row in audit.
+        if not trial_kind and re.search(r'品質異常之缺陷確認|品質檢驗停機看板',norm(r['停機代號說明'])):
+            if evidence:
+                candidates.append({**{k:r.get(k) for k in ['原始列號',DATE,MIN,REMARK]},'PVF判定依據':' / '.join(evidence),'判定':'品質檢驗／試塗摘要，非新增試塗；保留供核對'})
+            continue
         is_scope=bool(evidence and not other and (trial_text or (trial_kind and (mark or fr or plain))))
         gap=None
         if active and pd.notna(r[DATE]) and pd.notna(active['last_date']) and pd.notna(r['_clock']) and pd.notna(active['last_clock']):
@@ -362,6 +374,26 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if active and not trial_kind and CHANGE.search(norm(r['停機代號說明'])) and not cont: active=None; compatible=False
         observed=bool(mark or fr or plain or handover)
         link=bool(active and compatible and gap is not None and 0<=gap<=180 and trial_kind and observed and not other and not active['hard_closed'] and not (1 in ns) and (sequential or (cont and (not ns or min(ns)>lastmax or (min(ns)==lastmax and same_batch)))) and (not active['closed'] or sequential or (cont and (same_batch or same_paint or same_order))))
+        # R18: PASS is a process step, not a new trial episode when the sequence continues.
+        # Both order and front paint must match. Require a close, same-day actual trial,
+        # plus an explicit next ordinal or a documented planned change to this PASS.
+        cross_pass_inferred=False
+        if (not link and active and trial_kind and not other and same_order and same_paint
+                and pno and active.get('last_pass',active['pass']) and pno!=active.get('last_pass',active['pass'])
+                and r[DATE]==active['last_date'] and not active['hard_closed']
+                and (not front_batches or not active['batches'] or same_batch)
+                and measured(t) and active['rows'] and lastmax>=1):
+            prev=active['rows'][-1]; prev_end=prev['_end']
+            prev_t=prev[REMARK]
+            target=re.search(r'後續試塗[^。；\n]{0,35}第\s*('+NUM+r')\s*PASS',prev_t,re.I)
+            planned=bool(target and str(number(target.group(1)))==pno)
+            adjacent=bool(pd.notna(prev_end) and pd.notna(r['_clock']) and 0<=r['_clock']-prev_end<=180)
+            not_released=not bool(SPECIAL_PRODUCTION.search(prev_t) and not FOLLOWUP.search(prev_t))
+            if adjacent and not_released and ((ns and min(ns)==lastmax+1) or (not ns and planned and (plain or fr) and single_measurement_set(t))):
+                if not ns:
+                    mark=[(lastmax+1,plain or fr,0)]; ns=[lastmax+1]; cross_pass_inferred=True
+                link=True
+                active['flags'].add('R18同訂單同面漆跨PASS連續試塗，依實際序次合併')
         # R16: explicit continuation can change paint batch within a trial episode.
         # Require the same paint, sequential actual ordinal, same date/PASS/order scope,
         # an immediately preceding retry instruction, and no intervening change/closure.
@@ -376,6 +408,19 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 and RETRY.search(active['rows'][-1][REMARK])):
             link=True; batch_change_link=True
             active['flags'].add('R16承上頁連續試塗，批號變更：'+ ' / '.join(sorted(active['batches']))+' → '+' / '.join(sorted(front_batches)))
+        # R18: continuation after inspection/equipment work, where the source still explicitly says 承上頁.
+        # Same paint and compatible order/PASS/batch are all required; a batch match alone is never sufficient.
+        if not link and trial_kind and not other and cont and top and mark and measured(t):
+            prior=events[-1] if events else None
+            if prior and prior['top']==top and prior['last_date']==r[DATE] and (not order or order==prior['order']) and (not pno or not prior['pass'] or pno==prior['pass']) and front_batches and front_batches==prior.get('last_batches',prior['batches']) and not prior['hard_closed']:
+                prev_end=prior['rows'][-1]['_end']; prev_ord=max(prior['obs'],default=0)
+                if pd.notna(prev_end) and pd.notna(r['_clock']) and 0<=r['_clock']-prev_end<=180 and prev_ord and prev_ord+1 in ns:
+                    # A single measurement with conflicting summary/body ordinal is one attempt, not two.
+                    if len(set(ns))>1 and single_measurement_set(t) and set(ns)=={prev_ord,prev_ord+1}:
+                        mark=[m for m in mark if m[0]==prev_ord+1]; ns=[m[0] for m in mark]
+                        prior['flags'].add('R18同筆試塗標題與內文序次不同；單組量測依連續次序計一次，請核對')
+                    if min(ns)==prev_ord+1:
+                        active=prior; link=True; active['flags'].add('R18同塗料同批號承上頁，依前次結束時間連結')
         # A pure handover links only to the immediate compatible actual trial (same date/material, <=180 min).
         if not link and active and compatible and gap is not None and 0<=gap<=180 and trial_kind and observed and not other and active['rows'] and pure_handover(active['rows'][-1][REMARK]):
             link=True
@@ -387,12 +432,6 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 between=events[events.index(previous)+1:]
                 if between and all(v['order']==order and v['pass'] and v['pass']!=pno for v in between):
                     active=previous; link=True
-        # R13: reviewed D3K41U510 case. Same date, material and order; the
-        # later production recoat is counted as a follow-up under the agreed event scope.
-        if not link and trial_kind and order=='D3K41U510' and str(r[DATE].date())=='2025-07-30' and top=='PNBCE11R4' and 'N114-723' in front_batches and not ns and plain=='NG' and measured(t) and re.search(r'因生產時.*刮傷.*再覆塗',t) and '暫緩投產' in t:
-            prior=next((v for v in reversed(events) if v['order']==order and v['date']==r[DATE] and v['top']==top and 'N114-723' in v['batches'] and v['pass']==pno and set(v['obs'])=={1} and RETRY.search(v['rows'][-1][REMARK]) and not v['hard_closed']),None)
-            if prior is not None:
-                active=prior; link=True; active['flags'].add('R13人工審議歸併：同日後續覆塗；次數合理推定')
         if link and not evidence: evidence.append('關聯紀錄'); identified['關聯紀錄']+=1
         if not link and not is_scope:
             if evidence and not other and (trial_text or trial_kind): candidates.append({**{k:r.get(k) for k in ['原始列號',DATE,MIN,REMARK]},'PVF判定依據':' / '.join(evidence),'判定':'非試塗或關聯待確認'})
@@ -411,6 +450,8 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if pnote and pnote!='明示單PASS': active['flags'].add(pnote)
         if not active['order'] and order: active['order']=order
         if not active['pass'] and pno: active['pass']=pno
+        if pno:
+            active.setdefault('passes',set()).add(pno); active['last_pass']=pno
         active['multi']|=multi; active['batches'].update(front_batches); active['evidence'].update(evidence)
         if front_batches: active['last_batches']=set(front_batches)
         if changed=='是': active['changed']='是'; active['actual']=actual
@@ -425,6 +466,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
             elif res: old['res']=res
             heading=t[pos:].split('\n',1)[0]
             if res=='NG' and not re.search(r'(?<![A-Z])NG(?![A-Z])',heading,re.I) and RETRY.search(heading): old['inferred']=True
+            if cross_pass_inferred: old['inferred']=True
             old['text'].append(f"Excel列{r['原始列號']}："+t[pos:pos+180]); active['obs'][n]=old
         if fr: active['final']=fr
         if plain: active['plain']=plain
@@ -494,7 +536,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                     if '矛盾' in f and (latest or END_SWITCH.search(lasttext)): flags.discard(f)
                 if not synthetic: n=suggested; suggested=np.nan; method='明確紀錄'; basis='明示試塗序次及量測；無可連結後續紀錄'
             # Production recoat after a different initial trial remains unresolved as agreed.
-            if e['order'] and any(v is not e and v['order']==e['order'] and v['date']==e['date'] and ((RETRY.search(ts) and re.search(r'因生產時.*(?:刮傷|缺陷).*再覆塗',v['rows'][0][REMARK])) or (re.search(r'因生產時.*(?:刮傷|缺陷).*再覆塗',ts) and RETRY.search(v['rows'][0][REMARK]))) for v in events):
+            if e['order'] and any(v is not e and v['order']==e['order'] and v['top']==e['top'] and v['date']==e['date'] and ((nmax<=1 and RETRY.search(ts) and re.search(r'因生產時.*(?:刮傷|缺陷).*再覆塗',v['rows'][0][REMARK])) or (re.search(r'因生產時.*(?:刮傷|缺陷).*再覆塗',ts) and max(v['obs'],default=0)<=1 and RETRY.search(v['rows'][0][REMARK]))) for v in events):
                 n=np.nan; suggested=np.nan; method='待確認'; basis='原試塗與生產異常覆塗之事件歸屬待確認'; flags.add('試塗次數待確認')
                 if '暫緩投產' in lasttext: production='暫緩投產'
                 elif RETRY.search(lasttext): final=''; final_basis='原試塗與後續覆塗歸屬待確認'; flags.add('最終結果待確認')
@@ -531,6 +573,25 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
             flags.discard('試塗次數待確認')
             if first: flags.discard('首次結果待確認')
             flags.add('單次試塗合理推定（已納入統計）' if suggested==1 else '再試次數合理推定（已納入統計）')
+        # R19: raw ordinal is a label, NOT a count for a fragment beginning at 第3次 etc.
+        # Count observed distinct ordinals once; keep original source ordinal in details and links.
+        # Do not manufacture missing attempts in a PASS/episode that starts mid-sequence.
+        raw_ordinals=sorted(obs)
+        ordinal_map={k:k for k in raw_ordinals}
+        if raw_ordinals and raw_ordinals[0]>1 and not explicit_total:
+            ordinal_map={k:i+1 for i,k in enumerate(raw_ordinals)}
+            n=float(len(raw_ordinals)); lower=n; suggested=np.nan; method='合理推定'
+            basis='R19原始次序'+','.join(map(str,raw_ordinals))+'；僅計本事件實際不重複試塗紀錄，不補計前段次序'
+            first=obs[raw_ordinals[0]].get('res',''); inferred_first=first
+            flags.discard('試塗次數待確認'); flags.discard('首次結果待確認')
+            if not first: flags.add('首次結果待確認')
+            flags.add('原始試塗序次非1開始；依本事件實際紀錄計次，原始次序保留')
+            chosen=ordinal_map.get(chosen,0)
+        for rr in rows:
+            if rr['事件編號']==e['id']:
+                rr['原始次序對照']=json.dumps(ordinal_map,ensure_ascii=False)
+                if pd.notna(rr.get('推定試塗序次')):
+                    rr['推定試塗序次']=ordinal_map.get(rr['推定試塗序次'],rr['推定試塗序次'])
         durs=[r[MIN] for r in e['rows'] if not r['_handover']]; valid=[v for v in durs if pd.notna(v)]
         downtime=sum(valid) if len(valid)==len(durs) and valid else np.nan
         if pd.isna(downtime): flags.add('停機時間不完整')
@@ -545,17 +606,17 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         tags=[k for k,v in REASONS.items() if re.search(v,current_trial_text(ts),re.I)]
         reason=' / '.join(tags)
         repeat='是' if (pd.notna(lower) and lower>=2) or (pd.notna(n) and n>=2) else ('否' if n==1 else UNKNOWN)
-        result.append({'事件編號':e['id'],DATE:e['date'],'線別':'43CP','訂單號碼':e['order'],'訂單類型':order_type,'PASS類別':('第'+e['pass']+'PASS') if e['pass'] else ('單PASS' if e['actual']=='單PASS' else 'PASS待確認' if order_type==MULTI else '一般'), '底漆代碼':e['primer'],'面漆代碼':e['top'],'塗料批號':' / '.join(sorted(e['batches'])),'PVF判定依據':' / '.join(sorted(e['evidence'])),'實際試塗方式':e['actual'],'PASS變更':e['changed'],'試塗次數':n,'推定試塗次數':suggested,'推定首次結果':inferred_first,'次數判定方式':method,'次數判定依據':basis,'已知至少次數':lower,'首次試塗結果':first or UNKNOWN,'最終試塗結果':final or UNKNOWN,'生產判定':production,'最終結果判定依據':final_basis,'採用試塗次序':chosen or np.nan,'重複試塗':repeat,MIN:downtime,'異常標籤':reason,'主要異常':UNKNOWN,'調整方式':'','異常現象':'','異常原因':'','資料狀態':'待確認' if flags else '已確認','確認事項':'；'.join(sorted(flags)), '納入分析':True,'來源筆數':len(e['rows']),'原始列號':', '.join(str(r['原始列號']) for r in e['rows']),REMARK:ts})
-        for k,v in sorted(obs.items()): detail.append({'事件編號':e['id'],'試塗序次':k,'紀錄結果':v['res'] or UNKNOWN,'結果判定方式':'依紀錄合理推定' if v.get('inferred') else ('明確紀錄' if v['res'] else '未註明'),'原始片段':'\n'.join(v['text'])})
+        result.append({'事件編號':e['id'],DATE:e['date'],'線別':'43CP','訂單號碼':e['order'],'訂單類型':order_type,'PASS類別':('跨PASS ('+' / '.join('第'+x+'PASS' for x in sorted(e['passes']))+')') if len(e.get('passes',set()))>1 else ('第'+e['pass']+'PASS') if e['pass'] else ('單PASS' if e['actual']=='單PASS' else 'PASS待確認' if order_type==MULTI else '一般'), '底漆代碼':e['primer'],'面漆代碼':e['top'],'塗料批號':' / '.join(sorted(e['batches'])),'PVF判定依據':' / '.join(sorted(e['evidence'])),'實際試塗方式':e['actual'],'PASS變更':e['changed'],'試塗次數':n,'推定試塗次數':suggested,'推定首次結果':inferred_first,'次數判定方式':method,'次數判定依據':basis,'已知至少次數':lower,'首次試塗結果':first or UNKNOWN,'最終試塗結果':final or UNKNOWN,'生產判定':production,'最終結果判定依據':final_basis,'採用試塗次序':chosen or np.nan,'重複試塗':repeat,MIN:downtime,'異常標籤':reason,'主要異常':UNKNOWN,'調整方式':'','異常現象':'','異常原因':'','資料狀態':'待確認' if flags else '已確認','確認事項':'；'.join(sorted(flags)), '納入分析':True,'來源筆數':len(e['rows']),'原始列號':', '.join(str(r['原始列號']) for r in e['rows']),REMARK:ts})
+        for k,v in sorted(obs.items()): detail.append({'事件編號':e['id'],'試塗序次':ordinal_map.get(k,k),'原始試塗序次':k,'紀錄結果':v['res'] or UNKNOWN,'結果判定方式':'依紀錄合理推定' if v.get('inferred') else ('明確紀錄' if v['res'] else '未註明'),'原始片段':'\n'.join(v['text'])})
     cols=['事件編號',DATE,'線別','訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','塗料批號','PVF判定依據','實際試塗方式','PASS變更','試塗次數','推定試塗次數','推定首次結果','次數判定方式','次數判定依據','已知至少次數','首次試塗結果','最終試塗結果','生產判定','最終結果判定依據','採用試塗次序','重複試塗',MIN,'異常標籤','主要異常','調整方式','異常現象','異常原因','資料狀態','確認事項','納入分析','來源筆數','原始列號',REMARK]
     # Public data and audit are scoped exclusively to PVF trial events.
     # Full 43CP rows and global batch index are internal lookup data only.
-    links=pd.DataFrame(rows,columns=['事件編號','原始列號','工作表','Source_File',DATE,'開始時間','結束時間',MIN,'計入試塗停機','停機代號說明',REMARK,'PVF判定依據','批號比對來源列號','連結方式','推定試塗序次'])
+    links=pd.DataFrame(rows,columns=['事件編號','原始列號','工作表','Source_File',DATE,'開始時間','結束時間',MIN,'計入試塗停機','停機代號說明',REMARK,'PVF判定依據','批號比對來源列號','連結方式','推定試塗序次','原始次序對照'])
     candidate_df=pd.DataFrame(candidates,columns=['原始列號',DATE,MIN,REMARK,'PVF判定依據','判定'])
     candidate_df=candidate_df[candidate_df['PVF判定依據'].fillna('').ne('')].copy()
     used=links['PVF判定依據'].fillna('').str.split(' / ')
     audit={'PVF試塗案件數':len(result),'PVF試塗來源紀錄筆數':len(links),'PVF自動合併紀錄筆數':max(0,len(links)-len(result)), 'PVF待確認案件數':sum(r['資料狀態']=='待確認' for r in result),'PVF其他待核對試塗紀錄筆數':len(candidate_df),**{k+'辨識筆數':int(used.map(lambda x:k in x).sum()) for k in identified}}
-    return pd.DataFrame(result,columns=cols),pd.DataFrame(detail,columns=['事件編號','試塗序次','紀錄結果','結果判定方式','原始片段']),links,candidate_df,audit
+    return pd.DataFrame(result,columns=cols),pd.DataFrame(detail,columns=['事件編號','試塗序次','原始試塗序次','紀錄結果','結果判定方式','原始片段']),links,candidate_df,audit
 
 
 # V13: concise operational view; full evidence and derived columns remain internal.
@@ -563,7 +624,7 @@ EVENT_MAIN_COLUMNS=['事件編號',DATE,'訂單號碼','訂單類型','PASS類�
 
 # R17: event-level counts and batch-level observations have distinct denominators.
 def trial_ledger(events, details, links):
-    columns=['事件編號',DATE,'訂單號碼','訂單類型','PASS類別','改善階段','試塗序次','面漆代碼','本次面漆批號','試塗結果','結果依據','批號判定','原始列號','試塗證據','納入批號統計']
+    columns=['事件編號',DATE,'訂單號碼','訂單類型','PASS類別','改善階段','試塗序次','原始試塗序次','面漆代碼','本次面漆批號','試塗結果','結果依據','批號判定','原始列號','試塗證據','納入批號統計']
     out=[]
     for _,e in events.iterrows():
         eid=e['事件編號']; ds=details[details['事件編號'].eq(eid)]; ls=links[links['事件編號'].eq(eid)]
@@ -595,7 +656,7 @@ def trial_ledger(events, details, links):
             if n==1 and e['首次試塗結果'] in ['OK','NG','特採','特採待確認'] and res!=e['首次試塗結果']:
                 res=e['首次試塗結果']; rb='事件首次結果（含人工確認）'
             # Do not assign final event status to an unobserved last attempt: selected earlier trial can differ.
-            out.append({'事件編號':eid,DATE:e[DATE],'訂單號碼':e['訂單號碼'],'訂單類型':e['訂單類型'],'PASS類別':e['PASS類別'],'改善階段':e.get('改善階段',''),'試塗序次':n,'面漆代碼':code,'本次面漆批號':batch,'試塗結果':res,'結果依據':rb,'批號判定':bstatus,'原始列號':', '.join(map(str,matched['原始列號'].tolist())),'試塗證據':fragments or ('\n'.join(matched[REMARK].astype(str)) if not matched.empty else '次數已判定，缺逐次來源證據'),'納入批號統計':valid})
+            out.append({'事件編號':eid,DATE:e[DATE],'訂單號碼':e['訂單號碼'],'訂單類型':e['訂單類型'],'PASS類別':('第'+pass_info(matched.iloc[0][REMARK])[0]+'PASS' if len(matched)==1 and pass_info(matched.iloc[0][REMARK])[0] else 'PASS未明（跨PASS事件）' if str(e['PASS類別']).startswith('跨PASS') else e['PASS類別']),'改善階段':e.get('改善階段',''),'試塗序次':n,'原始試塗序次':q.iloc[0].get('原始試塗序次',n) if len(q)==1 else np.nan,'面漆代碼':code,'本次面漆批號':batch,'試塗結果':res,'結果依據':rb,'批號判定':bstatus,'原始列號':', '.join(map(str,matched['原始列號'].tolist())),'試塗證據':fragments or ('\n'.join(matched[REMARK].astype(str)) if not matched.empty else '次數已判定，缺逐次來源證據'),'納入批號統計':valid})
     return pd.DataFrame(out,columns=columns)
 
 def batch_trial_summary(ledger):
@@ -828,7 +889,9 @@ def extract_faults(events, links, detail=None):
         for _,r in src.iterrows():
             if not bool(r.get('計入試塗停機',True)): continue
             scope_layer=single_trial_layer(r[REMARK],materials,src)
+            ordinal_map=json.loads(r.get('原始次序對照') or '{}') if isinstance(r.get('原始次序對照'),str) else {}
             for n,segment0 in fault_segments(current_trial_text(r[REMARK])):
+                if n is not None and str(n) in ordinal_map: n=ordinal_map[str(n)]
                 if n is None and pd.notna(r.get('推定試塗序次')): n=int(r['推定試塗序次'])
                 segment=re.sub(r'試塗\s*\([^)]*\)', '', segment0, flags=re.I)
                 segment=re.sub(r'因第\s*\d+\s*pass[^。\n)]*', '', segment, flags=re.I)
@@ -1476,6 +1539,7 @@ def choose_source_sheet(b):
 # V25: one calculation source for management dashboard and exports.
 PHASE_COLORS=['#64748b','#d69a3d','#27876c']
 METHODS=pd.DataFrame([
+ ('跨PASS連續試塗','同訂單同面漆、同日時間連續且有明示後續PASS或連續試塗序次，跨PASS不另建事件；原始試塗序次與事件內次數分開；已結束後另行試塗分開計算。'),
  ('試塗次數判定','以實際試塗序次、獨立量測及結果為依據；同次正背面/N側S側不重複計次，交接及預定再試不計次；找不到可連結後續紀錄則以已知實際紀錄結算，歸屬不明仍待確認。'),
  ('試塗次數分布','各次數案件數／次數已確認或合理推定案件數；未知另列。'),
  ('重複試塗率','已知至少兩次案件數／可判定是否重複試塗案件數。'),
