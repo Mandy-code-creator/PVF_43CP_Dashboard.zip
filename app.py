@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V33.0'
+APP_VERSION='V35.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -353,7 +353,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
             gap=(r[DATE]-active['last_date']).days*1440+float(r['_clock'])-float(active['last_clock'])
         ns=[n for n,_,_ in mark]; lastmax=max(active['obs'],default=0) if active else 0
         same_paint=bool(active and top and active['top'] and top==active['top'])
-        same_batch=bool(active and front_batches and active['batches'] and front_batches==active['batches'])
+        same_batch=bool(active and front_batches and active['batches'] and front_batches==active.get('last_batches',active['batches']))
         same_order=bool(active and order and order==active['order'])
         compatible=bool(active and (not order or not active['order'] or same_order) and (not pno or not active['pass'] or pno==active['pass']) and (not top or not active['top'] or same_paint) and (not front_batches or not active['batches'] or same_batch))
         sequential=bool(ns and min(ns)>1 and min(ns)==lastmax+1 and (same_paint or same_batch or same_order or (cont and compatible and gap is not None and 0<=gap<=180)))
@@ -362,6 +362,20 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if active and not trial_kind and CHANGE.search(norm(r['停機代號說明'])) and not cont: active=None; compatible=False
         observed=bool(mark or fr or plain or handover)
         link=bool(active and compatible and gap is not None and 0<=gap<=180 and trial_kind and observed and not other and not active['hard_closed'] and not (1 in ns) and (sequential or (cont and (not ns or min(ns)>lastmax or (min(ns)==lastmax and same_batch)))) and (not active['closed'] or sequential or (cont and (same_batch or same_paint or same_order))))
+        # R16: explicit continuation can change paint batch within a trial episode.
+        # Require the same paint, sequential actual ordinal, same date/PASS/order scope,
+        # an immediately preceding retry instruction, and no intervening change/closure.
+        batch_change_link=False
+        if (not link and active and trial_kind and not other and cont and same_paint
+                and front_batches and active['batches'] and not same_batch
+                and (not order or not active['order'] or same_order)
+                and (not pno or not active['pass'] or pno==active['pass'])
+                and r[DATE]==active['last_date'] and gap is not None and 0<=gap<=180
+                and ns and min(ns)==lastmax+1 and lastmax>=1
+                and not active['hard_closed'] and not active['closed']
+                and RETRY.search(active['rows'][-1][REMARK])):
+            link=True; batch_change_link=True
+            active['flags'].add('R16承上頁連續試塗，批號變更：'+ ' / '.join(sorted(active['batches']))+' → '+' / '.join(sorted(front_batches)))
         # A pure handover links only to the immediate compatible actual trial (same date/material, <=180 min).
         if not link and active and compatible and gap is not None and 0<=gap<=180 and trial_kind and observed and not other and active['rows'] and pure_handover(active['rows'][-1][REMARK]):
             link=True
@@ -398,6 +412,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if not active['order'] and order: active['order']=order
         if not active['pass'] and pno: active['pass']=pno
         active['multi']|=multi; active['batches'].update(front_batches); active['evidence'].update(evidence)
+        if front_batches: active['last_batches']=set(front_batches)
         if changed=='是': active['changed']='是'; active['actual']=actual
         if re.search(r'改回第一PASS|試塗2PASS的第一PASS',t,re.I) and active['actual']=='單PASS': active['actual']='多/單PASS混合'; active['changed']='是'; active['multi']=True
         if not active['primer']: active['primer']=p
@@ -414,7 +429,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if fr: active['final']=fr
         if plain: active['plain']=plain
         current_t=current_trial_text(t); active['hard_closed']=bool(STOP.search(current_t) or RETURN.search(current_t) or NO_PRODUCTION.search(current_t) or END_SWITCH.search(current_t)); active['closed']=bool(active['hard_closed'] or (mark and mark[-1][1]=='OK'))
-        rows.append({'事件編號':active['id'],'原始列號':r['原始列號'],'工作表':source_sheet,'Source_File':r.get('Source_File',''),DATE:r[DATE],'開始時間':norm(r['開始時間']),'結束時間':norm(r['結束時間']),MIN:r[MIN],'計入試塗停機':not handover,'停機代號說明':r['停機代號說明'],REMARK:t,'PVF判定依據':' / '.join(evidence),'批號比對來源列號':', '.join(refs),'連結方式':('試塗交接' if handover else '次序/批號/代碼及時間相符' if link else '新事件候選')})
+        rows.append({'事件編號':active['id'],'原始列號':r['原始列號'],'工作表':source_sheet,'Source_File':r.get('Source_File',''),DATE:r[DATE],'開始時間':norm(r['開始時間']),'結束時間':norm(r['結束時間']),MIN:r[MIN],'計入試塗停機':not handover,'停機代號說明':r['停機代號說明'],REMARK:t,'PVF判定依據':' / '.join(evidence),'批號比對來源列號':', '.join(refs),'連結方式':('R16承上頁連續試塗（批號變更）' if batch_change_link else '試塗交接' if handover else '次序/批號/代碼及時間相符' if link else '新事件候選')})
     # Order-level classification before analysis filters; ambiguous route changes marked, not guessed.
     multi_orders={e['order'] for e in events if e['order'] and e['multi']}
     result=[]; detail=[]
@@ -545,6 +560,51 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
 
 # V13: concise operational view; full evidence and derived columns remain internal.
 EVENT_MAIN_COLUMNS=['事件編號',DATE,'訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','塗料批號','試塗次數','首次試塗結果','最終試塗結果','生產判定',MIN,'異常標籤','資料狀態','確認事項','納入分析']
+
+# R17: event-level counts and batch-level observations have distinct denominators.
+def trial_ledger(events, details, links):
+    columns=['事件編號',DATE,'訂單號碼','訂單類型','PASS類別','改善階段','試塗序次','面漆代碼','本次面漆批號','試塗結果','結果依據','批號判定','原始列號','試塗證據','納入批號統計']
+    out=[]
+    for _,e in events.iterrows():
+        eid=e['事件編號']; ds=details[details['事件編號'].eq(eid)]; ls=links[links['事件編號'].eq(eid)]
+        count=pd.to_numeric(e['試塗次數'],errors='coerce')
+        if pd.isna(count): continue
+        for n in range(1,int(count)+1):
+            q=ds[ds['試塗序次'].eq(n)]; fragments='\n'.join(q['原始片段'].astype(str)); refs=set(int(x) for x in re.findall(r'Excel列(\d+)：',fragments))
+            matched=ls[ls['原始列號'].isin(refs)]
+            if matched.empty and int(count)==1:
+                actual=ls[ls[REMARK].map(lambda t: measured(t) and not pure_handover(t))]
+                if len(actual)==1: matched=actual
+            # Use source-row pairing, not the aggregate event batch or a previous job's batch.
+            tops=set(norm(e['面漆代碼']).split(' / ')); pairs=set(); ambiguous=False
+            for _,r in matched.iterrows():
+                t=r[REMARK]; rt=set(paint_codes(t)[1].split(' / '))-{''}; use=rt & tops
+                if len(use)!=1: ambiguous=True; continue
+                code=next(iter(use)); bs={b for b,c in batch_pairs(t) if c==code}
+                if len(bs)!=1: ambiguous=True; continue
+                pairs.add((code,next(iter(bs))))
+            valid=bool(len(pairs)==1 and not ambiguous)
+            code,batch=next(iter(pairs)) if valid else (norm(e['面漆代碼']), '')
+            if valid: bstatus='來源列明示批號'
+            elif len(pairs)>1: bstatus='多批號／批號衝突，待核對'
+            else: bstatus='批號未能逐次確認'
+            res=q.iloc[0]['紀錄結果'] if len(q)==1 else UNKNOWN
+            rb=q.iloc[0]['結果判定方式'] if len(q)==1 else '無逐次結果證據'
+            if int(count)==1 and matched.shape[0]==1 and res==UNKNOWN:
+                res=e['首次試塗結果']; rb='單次事件結果'
+            if n==1 and e['首次試塗結果'] in ['OK','NG','特採','特採待確認'] and res!=e['首次試塗結果']:
+                res=e['首次試塗結果']; rb='事件首次結果（含人工確認）'
+            # Do not assign final event status to an unobserved last attempt: selected earlier trial can differ.
+            out.append({'事件編號':eid,DATE:e[DATE],'訂單號碼':e['訂單號碼'],'訂單類型':e['訂單類型'],'PASS類別':e['PASS類別'],'改善階段':e.get('改善階段',''),'試塗序次':n,'面漆代碼':code,'本次面漆批號':batch,'試塗結果':res,'結果依據':rb,'批號判定':bstatus,'原始列號':', '.join(map(str,matched['原始列號'].tolist())),'試塗證據':fragments or ('\n'.join(matched[REMARK].astype(str)) if not matched.empty else '次數已判定，缺逐次來源證據'),'納入批號統計':valid})
+    return pd.DataFrame(out,columns=columns)
+
+def batch_trial_summary(ledger):
+    cols=['面漆代碼','本次面漆批號','使用案件數','試塗次數','OK次數','NG次數','其他或未確認次數','OK比例(%)']
+    rows=[]
+    for (code,batch),g in ledger[ledger['納入批號統計'].eq(True)].groupby(['面漆代碼','本次面漆批號'],sort=True):
+        ok=int(g['試塗結果'].eq('OK').sum()); ng=int(g['試塗結果'].eq('NG').sum())
+        rows.append(dict(zip(cols,[code,batch,g['事件編號'].nunique(),len(g),ok,ng,len(g)-ok-ng,round(ok/(ok+ng)*100,2) if ok+ng else np.nan])))
+    return pd.DataFrame(rows,columns=cols)
 
 def event_main_view(d):
     return d[[c for c in EVENT_MAIN_COLUMNS+['改善階段'] if c in d.columns]].copy()
@@ -1710,7 +1770,18 @@ def main():
         f1,_=extract_faults(ed,links,details)
         with st.expander('逐次具體異常辨識（原文與處置）'):
             st.dataframe(f1.merge(ed[['事件編號','訂單號碼']],on='事件編號',how='left'),hide_index=True,use_container_width=True)
-        st.download_button('下載標準化資料與稽核 Excel',excel_bytes({**event_export_tables(ed),'具體異常明細':f1,'試塗明細':details,'來源紀錄':links,'PVF待核對試塗紀錄':candidates,'資料稽核':pd.DataFrame([audit])}),'PVF_normalized.xlsx')
+        ledger=trial_ledger(ed,details,links); batch_summary=batch_trial_summary(ledger)
+        with st.expander('逐次試塗明細與面漆批號追蹤',expanded=True):
+            st.caption('同一事件可使用不同批號；同一批號可跨不同事件。僅有逐次來源證據的批號納入批號統計，不將事件總次數重複分配給各批號。')
+            st.caption(f'逐次統計 {len(ledger)} 次｜批號已定位 {int(ledger["納入批號統計"].sum())} 次｜批號待核對 {int((~ledger["納入批號統計"]).sum())} 次')
+            st.dataframe(batch_summary,hide_index=True,use_container_width=True)
+            opts=['全部批號']+sorted(ledger.loc[ledger['納入批號統計'],'本次面漆批號'].unique().tolist())
+            chosen_batch=st.selectbox('面漆批號追蹤',opts,key='batch_trace_'+key)
+            display=ledger if chosen_batch=='全部批號' else ledger[ledger['本次面漆批號'].eq(chosen_batch)]
+            st.dataframe(display.drop(columns=['試塗證據']),hide_index=True,use_container_width=True)
+            with st.expander('逐次原始證據'):
+                st.dataframe(display,hide_index=True,use_container_width=True)
+        st.download_button('下載標準化資料與稽核 Excel',excel_bytes({**event_export_tables(ed),'具體異常明細':f1,'逐次試塗明細':ledger,'面漆批號統計':batch_summary,'試塗明細':details,'來源紀錄':links,'PVF待核對試塗紀錄':candidates,'資料稽核':pd.DataFrame([audit])}),'PVF_normalized.xlsx')
         if st.button('還原自動擷取結果'):
             st.session_state['edited']=events.copy(); st.session_state['editor_version']+=1; st.rerun()
     ed=normalize_edits(st.session_state['edited']); ed=ed[ed['納入分析'].fillna(False)&ed[DATE].notna()].copy()
@@ -1842,6 +1913,8 @@ def main():
       '塗層評估件數':coverage,'塗層判定證據':assess,'試塗來源紀錄':scoped_links,'逐次試塗證據':details[details['事件編號'].isin(d['事件編號'])],
       '多PASS工序比較':compare(compare_d[compare_d['訂單類型'].eq(MULTI)],phases,'PASS類別'),
       '預估節省停機時間':savings(compare_d,phases), '資料稽核':pd.DataFrame([scoped_audit])}
+    ledger=trial_ledger(d,details,scoped_links)
+    tables['逐次試塗明細']=ledger; tables['面漆批號統計']=batch_trial_summary(ledger); tables['逐次批號待核對']=ledger[~ledger['納入批號統計']]
     for typ,r in results.items():
         for field0,layer0 in [('面漆代碼','面漆'),('底漆代碼','底漆')]: tables[typ+' '+layer0+'代碼比較']=paint_comparison(r['g'],field0,phases)
     def comments(df, full=False):
