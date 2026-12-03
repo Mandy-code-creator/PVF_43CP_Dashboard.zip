@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V38.0'
+APP_VERSION='V39.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1610,12 +1610,19 @@ def wilson(k,n):
     return max(0.,mid-half),min(1.,mid+half)
 
 def proportion_test(a,b,na,nb,better='down'):
-    from scipy.stats import fisher_exact
     if pd.isna(a) or pd.isna(b) or not na or not nb: return '資料不足，無法判定',np.nan,np.nan,np.nan
     na,nb=int(na),int(nb); ka,kb=round(a*na/100),round(b*nb/100)
     pa,pb=ka/na,kb/nb; la,ua=wilson(ka,na); lb,ub=wilson(kb,nb)
     diff=pb-pa; lo=diff-np.hypot(pb-lb,ua-pa); hi=diff+np.hypot(ub-pb,pa-la)
-    pv=float(fisher_exact([[ka,na-ka],[kb,nb-kb]],alternative='two-sided').pvalue)
+    try:
+        from scipy.stats import fisher_exact
+        pv=float(fisher_exact([[ka,na-ka],[kb,nb-kb]],alternative='two-sided').pvalue)
+    except ImportError:
+        from math import comb
+        total=ka+kb; den=comb(na+nb,na)
+        weights=[comb(total,j)*comb(na+nb-total,na-j) for j in range(max(0,na-(na+nb-total)),min(na,total)+1)]
+        obs=comb(total,ka)*comb(na+nb-total,na-ka)
+        pv=min(1.,sum(w for w in weights if w<=obs)/den)
     favorable=100*diff*(1 if better=='up' else -1)
     if pv<=.05:
         status=('改善差異明確' if favorable>0 else '不利差異明確')+('；實務幅度較小' if abs(favorable)<10 else '')
@@ -1625,7 +1632,6 @@ def proportion_test(a,b,na,nb,better='down'):
     return status,pv,100*lo,100*hi
 
 def duration_test(g,p,q,key):
-    from scipy.stats import mannwhitneyu
     x=g.loc[g['改善階段'].eq(p),MIN].dropna().to_numpy(float); y=g.loc[g['改善階段'].eq(q),MIN].dropna().to_numpy(float)
     if not len(x) or not len(y): return '資料不足，無法判定',np.nan,np.nan,np.nan
     if key==TIME[2]: return '極值僅供參考（受樣本數影響）',np.nan,np.nan,np.nan
@@ -1633,11 +1639,17 @@ def duration_test(g,p,q,key):
     if min(len(x),len(y))<2: return '樣本不足，僅供觀察',np.nan,np.nan,np.nan
     rng=np.random.default_rng(310); n=4000
     dx=stat(x[rng.integers(len(x),size=(n,len(x)))],axis=1); dy=stat(y[rng.integers(len(y),size=(n,len(y)))],axis=1)
-    lo,hi=np.quantile(dy-dx,[.025,.975]); pv=float(mannwhitneyu(x,y,alternative='two-sided').pvalue)
+    lo,hi=np.quantile(dy-dx,[.025,.975])
+    try:
+        from scipy.stats import mannwhitneyu
+        pv=float(mannwhitneyu(x,y,alternative='two-sided').pvalue)
+    except ImportError:
+        pv=np.nan
     delta=stat(y)-stat(x)
     status=('縮短趨勢，尚待驗證' if delta<0 else '延長趨勢，尚待驗證' if delta>0 else '觀察值持平')
     if lo>0 or hi<0: status='縮短（Bootstrap區間未跨0）' if hi<0 else '延長（Bootstrap區間未跨0）'
     if min(len(x),len(y))<5: status+='；樣本少'
+    if pd.isna(pv): status+='；未安裝SciPy，無MW檢定'
     return status,pv,float(lo),float(hi)
 
 def efficiency_test(g,p,q,key,a,b,na,nb,better):
@@ -1868,6 +1880,44 @@ class ReviewRemote:
         if records: self.request('POST',{'on_conflict':'namespace,fingerprint'},[{'namespace':self.namespace,'fingerprint':k,'payload':review_validate(v)} for k,v in records.items()])
 
 
+
+# Browser-local persistence (same app origin/browser). No external service required.
+_BROWSER_HTML = r"""<!doctype html><html><body><script>
+const send=(type,extra={})=>parent.postMessage({isStreamlitMessage:true,type,...extra}, '*');
+let last=null;
+window.addEventListener('message',e=>{
+ if(e.source!==parent || e.data?.type!=='streamlit:render')return;
+ const a=e.data.args, id=a.command.id;
+ if(last===id)return; last=id;
+ try {
+   const name='pvf.manual.review.v1.'+a.namespace;
+   const read=()=>{const x=JSON.parse(localStorage.getItem(name)||'{"schema":1,"records":{}}'); if(x.schema!==1||!x.records||typeof x.records!=='object'||Array.isArray(x.records))throw Error('Invalid stored record'); return x;};
+   // Test storage access even for a new dataset, before allowing edits.
+   const probe=name+'.probe'; localStorage.setItem(probe,'1'); if(localStorage.getItem(probe)!=='1')throw Error('Storage unavailable'); localStorage.removeItem(probe);
+   let data=read();
+   if(a.command.updates){
+     for(const [k,v] of Object.entries(a.command.updates)) data.records[k]=v;
+     localStorage.setItem(name,JSON.stringify(data));
+     data=read();
+     for(const [k,v] of Object.entries(a.command.updates))if(JSON.stringify(data.records[k])!==JSON.stringify(v))throw Error('Save verification failed');
+   }
+   send('streamlit:setComponentValue',{value:{id,ok:true,records:data.records},dataType:'json'});
+ } catch(err){send('streamlit:setComponentValue',{value:{id,ok:false,error:String(err.message||err)},dataType:'json'});}
+});
+send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:0});
+</script></body></html>"""
+
+def browser_review_component(namespace,command):
+    import tempfile
+    from pathlib import Path
+    import streamlit.components.v1 as components
+    # Inline asset means replacing app.py alone is sufficient.
+    path=Path(tempfile.gettempdir())/('pvf_review_component_'+hashlib.sha256(_BROWSER_HTML.encode()).hexdigest()[:16]); path.mkdir(exist_ok=True)
+    (path/'index.html').write_text(_BROWSER_HTML,encoding='utf-8')
+    component=components.declare_component('pvf_review_browser_v1',path=str(path))
+    return component(namespace=namespace,command=command,key='pvf_browser_'+namespace,default=None)
+
+
 def main():
     import streamlit as st
     import plotly.graph_objects as go
@@ -1918,6 +1968,39 @@ def main():
     state=st.session_state.setdefault('pvf_review_store_v1',{})
     store=state.setdefault(namespace,{'records':{},'pending':{},'loaded':set(),'error':''})
     records=store['records']; pending_sync=store['pending']
+    # With no configured remote, block edits until the browser confirms storage access.
+    browser_ready=False; browser_failed=False
+    if not remote:
+        import uuid
+        command=store.setdefault('browser_command',{'id':uuid.uuid4().hex})
+        ack=browser_review_component(namespace,command)
+        if not isinstance(ack,dict) or ack.get('id')!=command['id']:
+            st.info('正在讀取／儲存瀏覽器人工確認紀錄，請勿重新整理。')
+            st.stop()
+        if ack.get('ok'):
+            try:
+                loaded=review_read_backup(json.dumps({'schema':REVIEW_SCHEMA,'namespace':namespace,'records':ack['records']},ensure_ascii=False).encode(),namespace)
+                if store.get('browser_ack')!=command['id']:
+                    records.clear(); records.update(loaded); pending_sync.clear()
+                    store['browser_ack']=command['id']; store['error']=''
+                    if command.get('updates'):
+                        st.session_state['review_notice']=f'瀏覽器儲存成功（已讀回驗證）：{len(command["updates"])} 件。'
+                    st.session_state.pop('dataset_key',None)
+                    if command.get('updates'):
+                        # Retire write commands after acknowledgement to prevent replay on iframe remount.
+                        store['browser_command']={'id':uuid.uuid4().hex}; st.rerun()
+                browser_ready=True
+            except Exception:
+                browser_failed=True; store['error']='瀏覽器確認紀錄格式錯誤，未覆蓋舊資料。'
+        else:
+            browser_failed=True; store['error']='瀏覽器儲存失敗／無法讀取。請勿重新整理，先下載備份或重試。'
+        if browser_failed:
+            st.error(store['error'])
+            if pending_sync:
+                st.download_button('下載尚未儲存的確認備份',review_backup(records,namespace),'PVF_人工確認紀錄.json',mime='application/json')
+            if st.button('重試瀏覽器儲存／讀取'):
+                store['browser_command']={'id':uuid.uuid4().hex,**({'updates':dict(pending_sync)} if pending_sync else {})}; st.rerun()
+            st.warning('目前禁止人工修正，避免再次遺失。可檢查瀏覽器網站儲存權限。')
     existing=st.session_state.get('edited')
     new_dataset=st.session_state.get('dataset_key')!=key or not isinstance(existing,pd.DataFrame) or not set(events.columns).issubset(existing.columns)
     if new_dataset:
@@ -1943,11 +2026,15 @@ def main():
         except Exception: store['error']='線上儲存失敗；修正仍在本次工作階段，請下載備份或重試。'; return False
     def persist_updates(updates):
         records.update(updates); pending_sync.update(updates)
-        return sync_review() if remote else False
+        if remote: return sync_review()
+        if updates:
+            import uuid
+            store['browser_command']={'id':uuid.uuid4().hex,'updates':dict(pending_sync)}
+        return False
     if config_error: st.warning(config_error)
     if store['error']: st.warning(store['error'])
     if remote and pending_sync: st.warning(f'尚有 {len(pending_sync)} 件人工確認未同步。')
-    if not remote: st.sidebar.caption('人工確認：暫存模式（尚未設定永久儲存）')
+    if not remote: st.sidebar.caption('人工確認：瀏覽器儲存（同裝置／同瀏覽器）' if browser_ready else '人工確認：儲存未就緒')
     else: st.sidebar.caption('人工確認：線上資料庫' + ('（待同步）' if pending_sync else ''))
     if page==pages[0]:
         st.header('Task 1｜資料擷取與確認')
@@ -1963,11 +2050,14 @@ def main():
             st.success('永久儲存已連線：直接修改下方表格並按儲存，下次載入相同來源時自動套用。')
         elif remote:
             st.warning('永久儲存尚未同步，請於進階管理重新讀取或重試同步。')
+        elif browser_ready:
+            st.success('瀏覽器儲存已就緒：修改後按儲存，確認成功後可F5或重新上傳原始Excel；同一瀏覽器自動還原。')
+            st.caption('更換瀏覽器、裝置、App網址或清除網站資料可能無法還原；建議定期備份。')
         else:
-            st.warning('目前僅暫存於本次工作階段。管理員須一次設定線上資料庫，才能關閉App後自動還原；未設定時可使用進階備份。')
+            st.error('儲存未就緒，暫停人工修正。')
         if len(keys)<len(events): st.warning('部分來源紀錄無法唯一識別；不會自動儲存或套用，請核對原始資料。')
         if st.session_state.get('review_notice'):
-            notice=st.session_state.pop('review_notice'); (st.success if notice.startswith('永久儲存成功') else st.info)(notice)
+            notice=st.session_state.pop('review_notice'); (st.success if notice.startswith(('永久儲存成功','瀏覽器儲存成功')) else st.info)(notice)
         edit=st.session_state['edited'].copy(); edit[DATE]=pd.to_datetime(edit[DATE],errors='coerce')
         statuses=['OK','NG','特採','特採待確認',UNKNOWN]
         cfg={'事件編號':st.column_config.TextColumn(disabled=True),'線別':st.column_config.TextColumn(disabled=True),'原始列號':st.column_config.TextColumn(disabled=True),REMARK:st.column_config.TextColumn(disabled=True,width='large'),'來源筆數':st.column_config.NumberColumn(disabled=True),'試塗次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),'已知至少次數':st.column_config.NumberColumn(min_value=1,step=1,format='%d'),MIN:st.column_config.NumberColumn(min_value=0,format='%.2f'),'首次試塗結果':st.column_config.SelectboxColumn(options=statuses),'最終試塗結果':st.column_config.SelectboxColumn(options=statuses),'生產判定':st.column_config.SelectboxColumn(options=['可投產','不投產','退料','推定退料','暫緩投產','特採投產','特採待確認',UNKNOWN]),'最終結果判定依據':st.column_config.TextColumn(disabled=True,width='large'),'訂單類型':st.column_config.SelectboxColumn(options=[NORMAL,MULTI]),'資料狀態':st.column_config.SelectboxColumn(options=['已確認','待確認']),'主要異常':st.column_config.SelectboxColumn(options=[UNKNOWN,*REASONS.keys(),'其他']),'納入分析':st.column_config.CheckboxColumn(),'重複試塗':st.column_config.TextColumn(disabled=True)}
@@ -1984,7 +2074,7 @@ def main():
             pending_view=unknown_count_view(pending)
             readonly=['已知至少次數','次數判定依據','原始列號',REMARK]
             edited_pending=st.data_editor(pending_view,column_order=[*EVENT_MAIN_COLUMNS,REVIEW_STATUS,'人工確認',*readonly],column_config={**cfg,'已知至少次數':st.column_config.NumberColumn(disabled=True),'次數判定依據':st.column_config.TextColumn(disabled=True,width='large')},hide_index=True,height=390,num_rows='fixed',use_container_width=True,key='editor_pending_'+key+'_'+str(st.session_state['editor_version']))
-            saved=st.form_submit_button('儲存人工確認及修正',type='primary',disabled=bool(remote and key not in store['loaded']))
+            saved=st.form_submit_button('儲存人工確認及修正',type='primary',disabled=bool((remote and key not in store['loaded']) or (not remote and not browser_ready)))
             st.caption('直接修改表格後按此按鈕；不需要另外上傳修正檔案。')
         if saved:
             merged=edit.set_index('事件編號',drop=False).copy()
@@ -1997,11 +2087,11 @@ def main():
                 updates,conflicts=review_changes(edit,edited,keys,records)
                 ok=persist_updates(updates) if updates else False
                 refresh_review()
-                st.session_state['review_notice']=(f'永久儲存成功：{len(updates)} 件，下次載入時自動套用。' if ok else f'本次工作階段已套用 {len(updates)} 件，尚未永久儲存。' if updates else '無新增修正。')+(' 無法唯一識別，未儲存：'+', '.join(conflicts) if conflicts else '')
+                st.session_state['review_notice']=(f'永久儲存成功：{len(updates)} 件，下次載入時自動套用。' if ok else (f'線上儲存失敗：{len(updates)} 件，請重試或下載備份，勿重新整理。' if remote else f'已提交 {len(updates)} 件，等待儲存確認；請勿重新整理。') if updates else '無新增修正。')+(' 無法唯一識別，未儲存：'+', '.join(conflicts) if conflicts else '')
                 st.rerun()
             except ValueError as ex: st.error(str(ex))
         with st.expander('進階管理｜連線、備份與還原（選用）',expanded=False):
-            st.caption('正常使用不需匯入JSON。線上儲存已設定時，修正會自動保留；備份僅供必要時使用。')
+            st.caption('正常使用不需匯入JSON。同一瀏覽器會自動保留；備份供換裝置或清除網站資料時使用。')
             if remote:
                 if st.button('重新讀取線上確認紀錄'):
                     try:
@@ -2016,11 +2106,11 @@ def main():
             else:
                 st.caption('管理員設定：請參考專案 README、supabase_setup.sql 與 secrets.example.toml。')
             backup=st.file_uploader('匯入歷史人工確認備份（JSON，選用）',type=['json'],key='review_backup_upload_'+key)
-            if backup is not None and st.button('套用備份（同來源紀錄）',disabled=bool(remote and key not in store['loaded'])):
+            if backup is not None and st.button('套用備份（同來源紀錄）',disabled=bool((remote and key not in store['loaded']) or (not remote and not browser_ready))):
                 try:
                     imported=review_read_backup(backup.getvalue(),namespace)
                     applicable={k:v for k,v in imported.items() if k in set(keys.values()) and (k not in records or v.get('updated_at','')>records[k].get('updated_at',''))}
-                    ok=persist_updates(applicable); refresh_review(); st.session_state['review_notice']=f'已匯入 {len(applicable)} 件；'+('已永久儲存。' if ok else '目前僅工作階段暫存。')+' 未匹配或較舊紀錄不覆蓋。'; st.rerun()
+                    ok=persist_updates(applicable); refresh_review(); st.session_state['review_notice']=f'已匯入 {len(applicable)} 件；'+('已永久儲存。' if ok else '等待瀏覽器儲存確認。')+' 未匹配或較舊紀錄不覆蓋。'; st.rerun()
                 except Exception as ex: st.error('備份匯入失敗：'+str(ex))
             st.download_button('下載人工確認備份 JSON',review_backup(records,namespace),'PVF_人工確認紀錄.json',mime='application/json')
         with st.expander('完整稽核與原始紀錄（需要時查看）',expanded=False):
@@ -2046,7 +2136,7 @@ def main():
         st.download_button('下載標準化資料與稽核 Excel',excel_bytes({**event_export_tables(ed),'具體異常明細':f1,'逐次試塗明細':ledger,'面漆批號統計':batch_summary,'試塗明細':details,'來源紀錄':links,'PVF待核對試塗紀錄':candidates,'資料稽核':pd.DataFrame([audit])}),'PVF_normalized.xlsx')
         with st.expander('還原自動擷取結果（清除本次資料人工修正）'):
             reset=st.checkbox('確認清除本次資料的已儲存人工確認紀錄')
-            if st.button('清除並還原',disabled=not reset or bool(remote and key not in store['loaded'])):
+            if st.button('清除並還原',disabled=not reset or bool((remote and key not in store['loaded']) or (not remote and not browser_ready))):
                 updates={k:{'fields':{},'confirmed':False,'updated_at':dt.datetime.now(dt.timezone.utc).isoformat()} for k in keys.values() if k in records}
                 persist_updates(updates); refresh_review(); st.rerun()
     ed=normalize_edits(st.session_state['edited']); ed=ed[ed['納入分析'].fillna(False)&ed[DATE].notna()].copy()
