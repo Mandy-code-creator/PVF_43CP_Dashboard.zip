@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V42.0'
+APP_VERSION='V43.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -724,13 +724,19 @@ def excel_bytes(tables):
         for name,d in tables.items():
             if not isinstance(d,pd.DataFrame): continue
             d=d.copy(); d=d.replace([np.inf,-np.inf],np.nan)
+            compact=any('\n' in str(c) for c in d.columns)
+            if compact:
+                for c in d.columns[2:]: d[c]=d[c].astype(object).where(d[c].notna(),'—')
             # Avoid formula injection from source remarks.
             for c in d.select_dtypes(include=['object','string']).columns: d[c]=d[c].map(lambda v: "'"+v if isinstance(v,str) and v.startswith(('=','+','-','@')) else v)
             d.to_excel(w,sheet_name=name[:31],index=False); ws=w.sheets[name[:31]]; ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
             from openpyxl.styles import Font,PatternFill,Alignment
-            for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='244A68')
+            for cell in ws[1]:
+                cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='244A68')
+                if compact: cell.alignment=Alignment(wrap_text=True,vertical='center',horizontal='center')
+            if compact: ws.row_dimensions[1].height=36
             for col in ws.columns:
-                letter=col[0].column_letter; ws.column_dimensions[letter].width=min(48,max(12,len(str(col[0].value))*2+2))
+                letter=col[0].column_letter; ws.column_dimensions[letter].width=(18 if col[0].column==1 else 32 if col[0].column==2 else 27) if compact else min(48,max(12,len(str(col[0].value))*2+2))
                 for cell in col[1:]:
                     if isinstance(cell.value,float): cell.number_format='0.##'
     return buf.getvalue()
@@ -1853,6 +1859,40 @@ def top_count_table(detail,phases,summary=None):
         if extra: out=pd.concat([out,pd.DataFrame(extra)],ignore_index=True)
     return out.sort_values(['面漆代碼','異常項目']).reset_index(drop=True)
 
+TOP_COUNT_NOTE='單位：次；— 表示該期間無試塗案件；0 表示無已定位異常紀錄。待核紀錄另列於完整統計，不代表合格。'
+
+def top_compact_table(detail, phases, windows, summary=None):
+    """Presentation only: preserve numeric counts and missing values from the audit table."""
+    full=top_count_table(detail,phases,summary)
+    cols=['面漆代碼','異常項目']+[p+'｜已定位次數' for p in phases]
+    out=full[cols].copy()
+    out.columns=['面漆代碼','異常項目']+[f'{p}\n{pd.Timestamp(w[0]):%Y/%m/%d} ～ {pd.Timestamp(w[1]):%Y/%m/%d}' for p,w in zip(phases,windows)]
+    return out
+
+def top_compact_html(table, title='', standalone=False):
+    import html
+    esc=lambda v: html.escape(str(v),quote=True)
+    parts=['<div class="pvf-compact"><table style="width:100%;table-layout:fixed;border-collapse:collapse;font-size:14px;line-height:1.45;color:inherit">']
+    if title: parts.append('<caption style="text-align:left;font-weight:600;padding:8px 0">'+esc(title)+'</caption>')
+    widths=[18,28]+[54/max(1,len(table.columns)-2)]*(len(table.columns)-2)
+    parts.append('<colgroup>'+''.join(f'<col style="width:{w}%">' for w in widths)+'</colgroup><thead><tr>')
+    for i,c in enumerate(table.columns):
+        pieces=str(c).split('\n',1)
+        label=esc(pieces[0])+('<div style="font-size:11px;font-weight:400;white-space:normal;margin-top:4px">'+esc(pieces[1])+'</div>' if len(pieces)>1 else '')
+        parts.append(f'<th style="border:1px solid #b6bec8;padding:10px 5px;background:rgba(100,116,139,.10);text-align:{"left" if i<2 else "center"};overflow-wrap:anywhere">{label}</th>')
+    parts.append('</tr></thead><tbody>')
+    for j,(_,group) in enumerate(table.groupby('面漆代碼',sort=False,dropna=False)):
+        for k,row in enumerate(group.itertuples(index=False,name=None)):
+            parts.append('<tr style="background:'+('rgba(100,116,139,.045)' if j%2 else 'transparent')+'">')
+            if k==0: parts.append(f'<td rowspan="{len(group)}" style="border:1px solid #b6bec8;padding:8px 6px;vertical-align:top;font-weight:600;overflow-wrap:anywhere">{esc(row[0])}</td>')
+            for i,v in enumerate(row[1:]):
+                parts.append(f'<td style="border:1px solid #b6bec8;padding:7px 6px;text-align:{"left" if i==0 else "center"};overflow-wrap:anywhere">{esc(fmt(v))}</td>')
+            parts.append('</tr>')
+    parts.append('</tbody></table><p style="font-size:12px;margin:8px 0">'+esc(TOP_COUNT_NOTE)+'</p></div>')
+    body=''.join(parts)
+    return ('<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+esc(title)+'</title></head><body style="font-family:Arial,sans-serif;margin:20px">'+body+'</body></html>') if standalone else body
+
+
 def top_coating_heatmap(detail,phases):
     import plotly.graph_objects as go
     if detail.empty: return go.Figure()
@@ -2425,6 +2465,8 @@ def main():
     for label,k in [('面漆色號改善總表','summary'),('面漆色號異常比較','detail'),('面漆異常分階段統計','long'),('面漆色號分階段總計','phase_summary'),('面漆分析涵蓋稽核','audit'),('面漆異常追溯明細','trace')]:
         tables[label]=pd.concat([r['ta'][k].assign(訂單類型=typ) for typ,r in results.items()],ignore_index=True)
     tables['面漆異常統計表']=pd.concat([top_count_table(r['ta']['detail'],phases,r['ta']['summary']).assign(訂單類型=typ) for typ,r in results.items()],ignore_index=True)
+    for typ,r in results.items():
+        tables[typ+' 面漆異常簡表']=top_compact_table(r['ta']['detail'],phases,windows,r['ta']['summary'])
     tables['面漆品質改善結論']=pd.concat([top_management(r['ta'],phases).assign(訂單類型=typ) for typ,r in results.items()],ignore_index=True)
     pass_rows=[]
     for typ,r in results.items():
@@ -2471,9 +2513,10 @@ def main():
         selected=ta['summary'] if not pick else ta['summary'][ta['summary']['面漆代碼'].isin(pick)]
         td=ta['detail'] if not pick else ta['detail'][ta['detail']['面漆代碼'].isin(pick)]
         st.subheader('3.1 各面漆色號改善前後異常統計表')
-        ct=top_count_table(td,phases,selected); show_table('面漆色號異常統計畫面',ct)
-        st.caption('次數＝已定位異常；待核紀錄另列，避免重複計數。無案件時次數留空；0為無已定位紀錄。')
-        st.download_button('下載面漆異常統計 Excel',excel_bytes({'面漆異常統計':ct,'完整統計':td,'來源明細':ta['trace']}),'面漆異常統計.xlsx')
+        ct=top_compact_table(td,phases,windows,selected)
+        if ct.empty: st.info('無符合條件的資料。')
+        else: st.markdown(top_compact_html(ct),unsafe_allow_html=True)
+        st.download_button('下載面漆異常統計 Excel',excel_bytes({'面漆異常統計':ct,'完整統計':top_count_table(td,phases,selected),'來源明細':ta['trace']}),'面漆異常統計.xlsx')
         st.subheader('3.2 面漆異常案件率比較')
         cols=['面漆代碼','異常分類','異常項目']+[p+'｜'+c for p in phases for c in ('異常案件數','項目可評估案件數','項目待確認案件數','異常案件率 (%)','全案件異常紀錄率 (%)')]+['首末改善幅度 (%)','比較判定']
         show_table('面漆異常案件率畫面',td[cols]); st.caption('項目可評估案件率與全案件紀錄率分開；資料缺漏時不可將未記錄視為合格。')
@@ -2528,7 +2571,7 @@ def main():
                     sections.append((typ+'｜各塗層與製程品質改善',r['qt'],[caution,*comments(r['qf'],True)],[n for n in r['qset'] if '異常紀錄率' not in n]))
                     topcols=['面漆代碼']+[p+'｜'+c for p in (phases[0],phases[-1]) for c in ('可評估案件數','平均異常數 (次/件)')]+['首末改善幅度 (%)','比較判定']
                     sections.append((typ+'｜面漆搖變性改善成效',top_management(r['ta'],phases),[TOP_NOTE,'完整分階段、同PASS及各異常明細請參閱Excel。'],[r['hname'],*top_rate_figs(r['ta']['summary'],phases,typ)]))
-                    sections.append((typ+'｜各面漆色號異常統計',top_count_table(r['ta']['detail'],phases,r['ta']['summary']),[TOP_NOTE],[]))
+                    sections.append((typ+'｜各面漆色號異常統計',top_compact_table(r['ta']['detail'],phases,windows,r['ta']['summary']),[TOP_COUNT_NOTE],[]))
                     sections.append((typ+'｜塗層評估資料涵蓋情況' ,r['cv'],['各階段可評估件數與異常紀錄率的分母一致；評估涵蓋率不同可能影響比較。'],[]))
                     sections.append((typ+'｜統計檢定明細',r['ef'].drop(columns=['訂單類型','說明']),['比例差值區間單位為百分點，時間差值區間為分鐘；管理表使用相對變化率%。'],[]))
                     sections.append((typ+'｜改善成效與結論',r['conclusion'].drop(columns='訂單類型'),['統計比較為探索性；多項比較未校正，須驗證資料及製程組成。'],[]))
@@ -2543,6 +2586,9 @@ def main():
                     except Exception as exc: failed.append(name+'：'+type(exc).__name__)
                 pack=io.BytesIO()
                 with zipfile.ZipFile(pack,'w',zipfile.ZIP_DEFLATED) as archive:
+                    for typ,r in results.items():
+                        ct=top_compact_table(r['ta']['detail'],phases,windows,r['ta']['summary'])
+                        archive.writestr(typ+' 面漆異常統計.html',top_compact_html(ct,typ+'｜各面漆色號異常統計',standalone=True))
                     for name,fig in report_figs.items():
                         if name in pngs: archive.writestr(name+'.png',pngs[name])
                         archive.writestr(name+'.html',chart_html(fig,name))
