@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V48.0'
+APP_VERSION='V49.0'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1934,7 +1934,6 @@ def top_rate_figs(summary,phases,typ):
     return out
 
 IMPACT_MAIN_COLS=['異常項目','異常案件數','異常案件率 (%)','≥3次案件率 (%)','平均停機(分)','退料件數']
-RISK_MAIN_COLS=['風險','面漆代碼','案件數','平均試塗次數','平均停機(分)','退料件數']
 def impact_main_view(frame):
     return frame.reindex(columns=IMPACT_MAIN_COLS).rename(columns={'異常案件率 (%)':'異常案件紀錄率 (%)'})
 
@@ -1945,8 +1944,7 @@ def repeated_batch_view(frame):
 TREND_MAIN_COLS=['期間','改善階段','面漆可評估案件','異常案件','案件發生率 (%)','首試有效案件','首試異常案件','首試異常率 (%)']
 IMPACT_NOTE='異常案件率＝該異常去重案件／當期面漆可評估案件×100%；虛線為圖中各異常項目之案件率及平均停機中位數，僅供相對優先排序，右上區優先檢視，非品質規格。停機及退料為案件關聯，非單項異常造成之時間或因果；不可跨項目加總。未記錄不等於合格。'
 TASK3_NOTE='案件發生率為面漆異常紀錄案件／面漆可評估案件；首試異常率為首試有該類紀錄案件／面漆可評估且首次結果已知案件。未記錄不等於合格；分群非根因判定。'
-RISK_NOTE='風險燈號為暫行管理門檻：紅＝有退料／推定退料，或平均試塗≥3次，或平均停機≥120分；黃＝平均試塗≥2次或平均停機≥60分，或資料不足／少於5件；其餘綠。非品質規格。'
-METHODS=pd.concat([METHODS,pd.DataFrame([('Task 3 指標',TASK3_NOTE),('現行風險',RISK_NOTE)],columns=METHODS.columns)],ignore_index=True)
+METHODS=pd.concat([METHODS,pd.DataFrame([('Task 3 指標',TASK3_NOTE)],columns=METHODS.columns)],ignore_index=True)
 GROUPS3=['膜厚與流變相關','表面外觀缺陷','色差與光澤','物性／塗料／設備']
 def mechanism3(cat):
     if cat.startswith(('膜厚','黏度')) or cat=='流動性不佳': return GROUPS3[0]
@@ -2003,19 +2001,12 @@ def task3_new(g,faults,assess,ledger,phases,windows,overall,typ,full_audit=True)
         fig.update_layout(xaxis_title='異常案件紀錄率 (%)',yaxis_title='平均停機時間 (分)',showlegend=False)
         fig.update_xaxes(range=[0,xmax],ticksuffix='%'); fig.update_yaxes(range=[0,ymax]); figs[typ+'｜異常項目與停機時間分析']=fig
 
-    rows=[]
-    for code,e in cur.groupby('面漆代碼'):
-        if not norm(code) or ' / ' in str(code): continue
-        h=cf[cf['事件編號'].isin(e['事件編號'])]; count=e['試塗次數'].dropna(); dur=e[MIN].dropna(); returned=int(e['生產判定'].isin(['退料','推定退料']).sum()); return_n=int(e['生產判定'].isin(['退料','推定退料','可投產','特採投產']).sum()); avg=count.mean(); tm=dur.mean(); pending=int((~h['定位']).sum()); den=len(cb[cb['事件編號'].isin(e['事件編號'])&cb['試塗次數'].gt(0)]); lower=int(h['定位'].sum())/den if den else None
-        risk='紅' if returned or avg>=3 or tm>=120 else '黃' if avg>=2 or tm>=60 or len(e)<5 or len(count)<len(e) or len(dur)<len(e) or not den or pending or return_n<len(e) else '綠'
-        rows.append({'風險':risk,'面漆代碼':code,'案件數':len(e),'退料件數':returned,'退料率 (%)':ratio3(returned,return_n),'退料有效件數':return_n,'平均試塗次數':avg,'平均停機(分)':tm,'平均已定位異常數':('—' if lower is None else f'{lower:.2f}')+(f' +{pending} 待核' if pending else ''),'平均有效案件':den})
-    risk=pd.DataFrame(rows,columns=['風險','面漆代碼','案件數','退料件數','退料率 (%)','退料有效件數','平均試塗次數','平均停機(分)','平均已定位異常數','平均有效案件']); risk=risk.sort_values(['風險','退料率 (%)','平均試塗次數'],ascending=[True,False,False],key=lambda x:x.map({'紅':0,'黃':1,'綠':2}) if x.name=='風險' else x)
     j=f.merge(ledger[['事件編號','試塗序次','面漆代碼','本次面漆批號','納入批號統計']],on=['事件編號','試塗序次'],how='left'); valid=j['定位']&j['納入批號統計'].eq(True); good=j[valid]; batch=good.groupby(['面漆代碼','本次面漆批號','異常內容']).agg(異常次數=('事件編號','size'),異常案件=('事件編號','nunique')).reset_index().sort_values('異常次數',ascending=False)
     exposure=ledger[ledger['事件編號'].isin(g['事件編號'])&ledger['納入批號統計'].eq(True)].groupby(['面漆代碼','本次面漆批號']).agg(已確認批號試塗次數=('事件編號','size')).reset_index()
     batch=batch.merge(exposure,on=['面漆代碼','本次面漆批號'],how='left'); batch['重複異常']=np.where(batch['異常次數']>=2,'是','否')
     trend,tf=task3_trend(g,faults,assess,overall,phases,windows,'季') if full_audit else (pd.DataFrame(),go.Figure()); half,_=task3_trend(g,faults,assess,overall,phases,windows,'半年',build_fig=False) if full_audit else (pd.DataFrame(),None)
     if full_audit: figs[typ+'｜面漆時間趨勢']=tf
-    return {'tables':{'面漆機制比較':mech,'異常營運衝擊':impact,'現行色號風險':risk,'季度趨勢':trend,'半年趨勢':half,'面漆批號異常追蹤':batch,'批號待核':j[~valid]},'figs':figs}
+    return {'tables':{'面漆機制比較':mech,'異常營運衝擊':impact,'季度趨勢':trend,'半年趨勢':half,'面漆批號異常追蹤':batch,'批號待核':j[~valid]},'figs':figs}
 
 def top_management(ta,phases):
     out=[]; p,q=phases[0],phases[-1]
@@ -2641,14 +2632,12 @@ def main():
                 if fig.data: show_fig(name,fig)
         st.caption(IMPACT_NOTE+' ≥3次案件率以該異常且試塗次數已知的案件為分母。')
         st.caption('Pareto：僅統計當期面漆已確認試塗次序的異常，同事件、同次序、同異常去重；累積占比最高100%，未定位紀錄不納入。')
-        st.subheader('3.3 現行階段各色號風險評估')
-        risk_view=nt['現行色號風險'].copy(); risk_view['風險']=risk_view['風險'].map({'紅':'🔴 紅','黃':'🟡 黃','綠':'🟢 綠'}); show_table('現行色號風險',risk_view.reindex(columns=RISK_MAIN_COLS)); st.caption(RISK_NOTE)
         if chart_type==MULTI:
             with st.expander('相同PASS比較（補充）'):
                 pt=tables['面漆同PASS異常比較']; pt=pt[pt['訂單類型'].eq(chart_type)] if not pt.empty else pt
                 if not pt.empty: pt=pt[(pt[phases[0]+'｜試塗案件數']>0)&(pt[phases[-1]+'｜試塗案件數']>0)&pt['PASS類別'].astype(str).str.match(r'^(第\d+PASS|單PASS)$')]
                 show_table('同PASS比較',pt[['PASS類別','面漆代碼','異常項目']+[p+'｜面漆案件紀錄率 (%)' for p in phases]+['面漆分母Fisher p值','面漆分母比較判定']] if not pt.empty else pt)
-        st.subheader('3.4 改善後品質趨勢與批號追蹤')
+        st.subheader('3.3 改善後品質趨勢與批號追蹤')
         c1,c2=st.columns(2)
         unit=c1.radio('趨勢時間單位',['季','半年'],horizontal=True)
         metric=c2.radio('趨勢指標',['異常案件紀錄率 (%)','首試異常率 (%)'],horizontal=True)
@@ -2700,7 +2689,7 @@ def main():
                     if include_extra: sections.append((typ+'｜各塗層與製程品質改善',r['qt'].drop(columns=['每百次頻率變化率 (%)','頻率判定'],errors='ignore'),[caution,*comments(r['qf'],True)],[n for n in extra_quality if '異常紀錄率' not in n]))
                     sections.append((typ+'｜各面漆色號異常統計',top_compact_table(r['ta']['detail'],phases,windows,r['ta']['summary'],r['g']),[TOP_COUNT_NOTE],[]))
                     for label,frame in r['new']['tables'].items():
-                        if label not in ('批號待核','半年趨勢','面漆機制比較'): sections.append((typ+'｜'+label,None if label=='季度趨勢' else impact_main_view(frame) if label=='異常營運衝擊' else frame.reindex(columns=RISK_MAIN_COLS) if label=='現行色號風險' else repeated_batch_view(frame) if label=='面漆批號異常追蹤' else frame,[IMPACT_NOTE+' Pareto僅納入已定位之面漆異常次數，累積占比不超過100%。' if label=='異常營運衝擊' else RISK_NOTE if label=='現行色號風險' else TASK3_NOTE],[n for n in r['new']['figs'] if (label=='異常營運衝擊' and ('異常項目與停機時間分析' in n or '面漆異常 Pareto' in n)) or (label=='季度趨勢' and '時間趨勢' in n)]))
+                        if label not in ('批號待核','半年趨勢','面漆機制比較'): sections.append((typ+'｜'+label,None if label=='季度趨勢' else impact_main_view(frame) if label=='異常營運衝擊' else repeated_batch_view(frame) if label=='面漆批號異常追蹤' else frame,[IMPACT_NOTE+' Pareto僅納入已定位之面漆異常次數，累積占比不超過100%。' if label=='異常營運衝擊' else TASK3_NOTE],[n for n in r['new']['figs'] if (label=='異常營運衝擊' and ('異常項目與停機時間分析' in n or '面漆異常 Pareto' in n)) or (label=='季度趨勢' and '時間趨勢' in n)]))
                     if include_extra: sections.append((typ+'｜塗層評估資料涵蓋情況' ,r['cv'],['各階段可評估件數與異常紀錄率的分母一致；評估涵蓋率不同可能影響比較。'],[]))
                     sections.append((typ+'｜統計檢定明細',r['ef'].drop(columns=['訂單類型','說明']),['比例差值區間單位為百分點，時間差值區間為分鐘；管理表使用相對變化率%。'],[]))
                     sections.append((typ+'｜改善成效與結論',r['conclusion'].drop(columns='訂單類型'),['統計比較為探索性；多項比較未校正，須驗證資料及製程組成。'],[]))
