@@ -7,3 +7,5 @@ openpyxl
 python-docx
 matplotlib
 kaleido
+python-pptx
+Pillow
