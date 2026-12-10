@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V53.0'
+APP_VERSION='V53.1'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1161,7 +1161,16 @@ def chart_png(name,fig):
         if any(f.name==font_name for f in font_manager.fontManager.ttflist): plt.rcParams['font.family']=font_name; break
     plt.rcParams['axes.unicode_minus']=False
     f,ax=plt.subplots(figsize=(8,3.8)); traces=list(fig.data); typ=traces[0].type if traces else ''
-    if (fig.layout.meta or {}).get('pareto_percent') and traces:
+    if (fig.layout.meta or {}).get('management_monthly') and traces:
+        meta=fig.layout.meta; bar=traces[0]; xx=np.arange(len(bar.x)); yy=np.asarray(bar.y,dtype=float)
+        f.set_size_inches(12,5.6); ax.bar(xx,yy,color=list(bar.marker.color),width=.70)
+        for m in meta['monthly_means']:
+            ax.hlines(m['value'],m['start']-.45,m['end']+.45,color='#24374b',linestyle='--',linewidth=1.6)
+        for i,v in enumerate(yy):
+            if len(xx)<=30: ax.annotate(f'{v:.2f}',(i,v),xytext=(0,4),textcoords='offset points',ha='center',fontsize=9)
+        ticks=meta['monthly_ticks']; ax.set_xticks(ticks,[meta['monthly_short'][i] for i in ticks],rotation=45 if len(xx)>12 else 0,ha='right' if len(xx)>12 else 'center',fontsize=10)
+        ax.set_ylim(*fig.layout.yaxis.range); ax.set_xlabel('有有效紀錄月份（非等時間距）'); ax.text(.5,1.015,meta['monthly_summary'],transform=ax.transAxes,ha='center',va='bottom',fontsize=10)
+    elif (fig.layout.meta or {}).get('pareto_percent') and traces:
         bar,line=traces; xx=np.arange(len(bar.x)); yy=np.asarray(bar.y,dtype=float)
         ax.bar(xx,yy,color=list(bar.marker.color),width=.62,label=bar.name)
         ax.plot(xx,np.asarray(line.y,dtype=float),marker='o',color='#d89038',label=line.name)
@@ -1230,9 +1239,9 @@ def chart_png(name,fig):
             color=meta['phase_colors'][phase]; ax.axvspan(a-.5,b+.5,color=color,alpha=.075)
             if j: ax.axvline(a-.5,color='#64748b',ls='--',lw=1)
             ax.text((a+b)/2,1.01,phase,transform=ax.get_xaxis_transform(),ha='center',va='bottom',fontsize=8,color=color)
-    ax.set_ylabel(str(fig.layout.yaxis.title.text or '')) if not (typ=='bar' and getattr(traces[0],'orientation',None)=='h') else None; ax.set_title(name,pad=22 if (fig.layout.meta or {}).get('phase_groups') else 8); ax.grid(axis='y',alpha=.2); 
+    ax.set_ylabel(str(fig.layout.yaxis.title.text or '')) if not (typ=='bar' and getattr(traces[0],'orientation',None)=='h') else None; ax.set_title(name,pad=28 if (fig.layout.meta or {}).get('management_monthly') else 22 if (fig.layout.meta or {}).get('phase_groups') else 8); ax.grid(axis='y',alpha=.2); 
     if len(traces)>1 and typ!='box': ax.legend(fontsize=7)
-    f.tight_layout(); reduce_export_label_overlap(f,ax); b=io.BytesIO(); f.savefig(b,format='png',dpi=180,bbox_inches='tight'); plt.close(f); b.seek(0); return b.getvalue()
+    f.tight_layout(); reduce_export_label_overlap(f,ax); b=io.BytesIO(); f.savefig(b,format='png',dpi=240 if (fig.layout.meta or {}).get('management_monthly') else 180,bbox_inches='tight'); plt.close(f); b.seek(0); return b.getvalue()
 
 def word_bytes_v25(sections, figures, settings, pngs):
     from docx import Document
@@ -1370,6 +1379,11 @@ def style_chart(name, fig):
         fig.update_yaxes(ticktext=[f'{fmt(v)}%' for v in fig.layout.yaxis.tickvals])
     if fig.layout.xaxis.ticksuffix=='%' and fig.layout.xaxis.tickvals:
         fig.update_xaxes(ticktext=[f'{fmt(v)}%' for v in fig.layout.xaxis.tickvals])
+    if (fig.layout.meta or {}).get('management_monthly'):
+        mm=fig.layout.meta; fig.update_layout(title=dict(text=name+'<br><sup>'+mm['monthly_summary']+'</sup>',font=dict(size=22)),margin=dict(l=75,r=30,t=110,b=110),height=510,bargap=.25)
+        fig.update_xaxes(tickangle=-45 if ncat>12 else 0,tickfont=dict(size=12))
+        for t in bars:
+            t.update(textfont=dict(size=12),outsidetextfont=dict(size=12),textposition='outside' if ncat<=30 else 'none')
     hidden=0
     if traces and not bars and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
         hidden=_scatter_labels(fig,width,height)
@@ -1750,16 +1764,36 @@ def efficiency_figs(g,phases,typ):
 
 
 def management_trends(g,overall,phases,windows,typ):
+    """Compact observed-month bars; exact phase boundaries and event-weighted means."""
     import plotly.graph_objects as go
     bins=[b for b in trend_intervals(overall,'月',phases,windows) if b['phase'] in phases]
-    out={}; labels=[b['label'] for b in bins]
+    palette=dict(zip(phases,PHASE_COLORS)); out={}
     for col,label,unit in [('試塗次數','月別平均試塗次數','次/件'),(MIN,'月別平均停機時間','分/件')]:
-        vals=[]; ns=[]
+        records=[]
         for b in bins:
-            x=g.loc[g[DATE].ge(b['start'])&g[DATE].lt(b['end']),col].dropna(); vals.append(x.mean()); ns.append(len(x))
-        if not any(ns): continue
-        f=go.Figure(go.Scatter(x=labels,y=vals,mode='lines+markers',connectgaps=False,customdata=ns,hovertemplate='%{x}<br>%{y:.2f} '+unit+'<br>有效 %{customdata}件<extra></extra>'))
-        f.update_xaxes(type='category',categoryorder='array',categoryarray=labels); f.update_yaxes(title=unit,rangemode='tozero'); mark_trend_phases(f,bins,labels,phases); out[typ+'｜'+label]=f
+            x=g.loc[g[DATE].ge(b['start'])&g[DATE].lt(b['end'])&g['改善階段'].eq(b['phase']),col].dropna()
+            if len(x): records.append((b,float(x.mean()),len(x)))
+        if not records: continue
+        labels=[b['label'] for b,v,n in records]; vals=[v for b,v,n in records]
+        # Keep split months distinct even when both segments have observations.
+        short=[b['start'].strftime('%y/%m')+(f"-{b['start'].day:02d}" if '[' in b['label'] else '') for b,v,n in records]
+        means=[]; f=go.Figure()
+        for phase in phases:
+            ix=[i for i,(b,v,n) in enumerate(records) if b['phase']==phase]
+            if not ix: continue
+            h=g.loc[g['改善階段'].eq(phase)&g[DATE].ge(pd.Timestamp(overall[0]))&g[DATE].lt(pd.Timestamp(overall[1])+pd.Timedelta(days=1)),col].dropna()
+            if len(h): means.append(dict(phase=phase,start=min(ix),end=max(ix),value=float(h.mean()),n=len(h),color=palette[phase]))
+        f.add_bar(x=labels,y=vals,marker_color=[palette[b['phase']] for b,v,n in records],showlegend=False,text=[f'{v:.2f}' for v in vals],textposition='outside',customdata=[[n,b['phase'],b['start'].strftime('%Y/%m/%d'),(b['end']-pd.Timedelta(days=1)).strftime('%Y/%m/%d')] for b,v,n in records],hovertemplate='%{customdata[2]} – %{customdata[3]}<br>%{customdata[1]}<br>平均 %{y:.2f} '+unit+'<br>有效 %{customdata[0]}件<extra></extra>')
+        step=max(1,int(np.ceil(len(labels)/24)))
+        ticks=sorted(set(range(0,len(labels),step))|{len(labels)-1}|{m['start'] for m in means})
+        f.update_xaxes(type='category',categoryorder='array',categoryarray=labels,tickmode='array',tickvals=[labels[i] for i in ticks],ticktext=[short[i] for i in ticks],title='有有效紀錄月份（非等時間距）')
+        f.update_yaxes(title=unit,range=[0,max(1,max(vals)*1.28)])
+        for m in means:
+            f.add_shape(type='line',xref='x',yref='y',x0=m['start']-.45,x1=m['end']+.45,y0=m['value'],y1=m['value'],line=dict(color='#24374b',dash='dash',width=2))
+        # A compact subtitle gives exact phase averages without labels competing with bars.
+        summary='　｜　'.join(f"{m['phase']} 平均 {m['value']:.2f} (N={m['n']})" for m in means)
+        f.update_layout(bargap=.25,meta=dict(management_monthly=True,monthly_short=short,monthly_ticks=ticks,monthly_means=means,monthly_summary=summary))
+        out[typ+'｜'+label]=f
     return out
 
 
@@ -2651,7 +2685,7 @@ def main():
         st.header('Task 2｜試塗效率改善分析'); st.caption(scope_note)
         st.subheader('改善前後試塗效率比較')
         for name,fig in chosen['fset'].items(): show_fig(name,fig)
-        st.caption('平均值僅使用有效案件；未確認不當作0。月別依實際改善日期切分，空白表示無有效資料。')
+        st.caption('平均值僅使用有效案件；未確認不當作0。月別依實際改善日期切分，僅顯示有有效紀錄月份（非等時間距）；虛線為各階段有效案件加權平均。')
         with st.expander('統計數據與各階段逐項比較（稽核）'):
             show_table('效率比較',chosen['et']); st.dataframe(chosen['ef'].drop(columns=['訂單類型','說明']),hide_index=True,use_container_width=True)
         with st.expander('試塗次數待確認（追蹤用）'):
