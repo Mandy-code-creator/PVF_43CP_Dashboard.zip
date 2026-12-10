@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V53.1'
+APP_VERSION='V53.2'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1165,9 +1165,12 @@ def chart_png(name,fig):
         meta=fig.layout.meta; bar=traces[0]; xx=np.arange(len(bar.x)); yy=np.asarray(bar.y,dtype=float)
         f.set_size_inches(12,5.6); ax.bar(xx,yy,color=list(bar.marker.color),width=.70)
         for m in meta['monthly_means']:
-            ax.hlines(m['value'],m['start']-.45,m['end']+.45,color='#24374b',linestyle='--',linewidth=1.6)
+            ax.hlines(m['value'],m['start']-.45,m['end']+.45,color=m['color'],linestyle='--',linewidth=1.4,zorder=2)
         for i,v in enumerate(yy):
-            if len(xx)<=30: ax.annotate(f'{v:.2f}',(i,v),xytext=(0,4),textcoords='offset points',ha='center',fontsize=9)
+            if len(xx)<=30:
+                m=next((m for m in meta['monthly_means'] if m['start']<=i<=m['end']),None)
+                anchor=max(v,m['value']) if m and abs(v-m['value'])<=fig.layout.yaxis.range[1]*.065 else v
+                ax.annotate(f'{v:.2f}',(i,anchor),xytext=(0,5),textcoords='offset points',ha='center',va='bottom',fontsize=9,zorder=10,bbox=dict(facecolor='white',edgecolor='none',pad=.5))
         ticks=meta['monthly_ticks']; ax.set_xticks(ticks,[meta['monthly_short'][i] for i in ticks],rotation=45 if len(xx)>12 else 0,ha='right' if len(xx)>12 else 'center',fontsize=10)
         ax.set_ylim(*fig.layout.yaxis.range); ax.set_xlabel('有有效紀錄月份（非等時間距）'); ax.text(.5,1.015,meta['monthly_summary'],transform=ax.transAxes,ha='center',va='bottom',fontsize=10)
     elif (fig.layout.meta or {}).get('pareto_percent') and traces:
@@ -1383,7 +1386,7 @@ def style_chart(name, fig):
         mm=fig.layout.meta; fig.update_layout(title=dict(text=name+'<br><sup>'+mm['monthly_summary']+'</sup>',font=dict(size=22)),margin=dict(l=75,r=30,t=110,b=110),height=510,bargap=.25)
         fig.update_xaxes(tickangle=-45 if ncat>12 else 0,tickfont=dict(size=12))
         for t in bars:
-            t.update(textfont=dict(size=12),outsidetextfont=dict(size=12),textposition='outside' if ncat<=30 else 'none')
+            t.update(textfont=dict(size=12),outsidetextfont=dict(size=12),textposition='none')
     hidden=0
     if traces and not bars and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
         hidden=_scatter_labels(fig,width,height)
@@ -1789,7 +1792,14 @@ def management_trends(g,overall,phases,windows,typ):
         f.update_xaxes(type='category',categoryorder='array',categoryarray=labels,tickmode='array',tickvals=[labels[i] for i in ticks],ticktext=[short[i] for i in ticks],title='有有效紀錄月份（非等時間距）')
         f.update_yaxes(title=unit,range=[0,max(1,max(vals)*1.28)])
         for m in means:
-            f.add_shape(type='line',xref='x',yref='y',x0=m['start']-.45,x1=m['end']+.45,y0=m['value'],y1=m['value'],line=dict(color='#24374b',dash='dash',width=2))
+            f.add_shape(type='line',xref='x',yref='y',x0=m['start']-.45,x1=m['end']+.45,y0=m['value'],y1=m['value'],line=dict(color=m['color'],dash='dash',width=1.5),layer='below')
+        # Foreground labels: lift near the phase mean and mask any reference-line intersection.
+        f.update_traces(textposition='none')
+        if len(labels)<=30:
+            for i,v in enumerate(vals):
+                m=next((m for m in means if m['start']<=i<=m['end']),None)
+                anchor=max(v,m['value']) if m and abs(v-m['value'])<=max(1,max(vals)*1.28)*.065 else v
+                f.add_annotation(x=labels[i],y=anchor,text=f'{v:.2f}',showarrow=False,yanchor='bottom',yshift=5,font=dict(size=12,color='#203344'),bgcolor='white',borderpad=1)
         # A compact subtitle gives exact phase averages without labels competing with bars.
         summary='　｜　'.join(f"{m['phase']} 平均 {m['value']:.2f} (N={m['n']})" for m in means)
         f.update_layout(bargap=.25,meta=dict(management_monthly=True,monthly_short=short,monthly_ticks=ticks,monthly_means=means,monthly_summary=summary))
