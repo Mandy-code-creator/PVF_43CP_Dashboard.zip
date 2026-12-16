@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V53.2'
+APP_VERSION='V53.4'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1153,6 +1153,80 @@ def reason_table(d, phases):
             count=int(g['異常標籤'].fillna('').str.split(' / ').map(lambda x:r in x).sum()); out.append({'改善階段':p,'異常類別':r,'案件數':count,'可辨識案件數':int(known.sum()),'全部案件數':len(g),'異常發生率 (%)':100*count/known.sum() if known.sum() else np.nan})
     return pd.DataFrame(out)
 
+IMPACT_GROUPS = (
+    ('優先改善', '#b74747', '高紀錄率／長停機'),
+    ('重點關注', '#9a741b', '低紀錄率／長停機'),
+    ('降低發生率', '#b97826', '高紀錄率／短停機'),
+    ('持續觀察', '#247961', '低紀錄率／短停機'),
+)
+
+def impact_group(x, y, xmid, ymid):
+    # A point on a median reference line belongs to the high side.
+    return (0 if x >= xmid else 1) if y >= ymid else (2 if x >= xmid else 3)
+
+def impact_order(points, xmid, ymid):
+    return sorted(points, key=lambda p:(impact_group(p[0],p[1],xmid,ymid),-p[0],-p[1],p[2]))
+
+def draw_impact_export_labels(fig, ax, points, xmid, ymid):
+    """True coordinates, median-based grouping, and a collision-tested numbered key."""
+    from matplotlib.transforms import Bbox
+    from matplotlib.text import Text
+    from collections import defaultdict
+    import math, textwrap
+    ordered=impact_order(points,xmid,ymid)
+    groups=defaultdict(list)
+    rows=[]
+    for k,(title,color,meaning) in enumerate(IMPACT_GROUPS):
+        rows.append(('header',None,title+'｜'+meaning,color))
+        members=[(i,x,y,label) for i,(x,y,label) in enumerate(ordered,1) if impact_group(x,y,xmid,ymid)==k]
+        if not members: rows.append(('empty',None,'— 無項目','#64748b'))
+        for i,x,y,label in members:
+            groups[(x,y)].append(i)
+            lines=textwrap.wrap(label,width=18,break_long_words=True,break_on_hyphens=False) or ['']
+            rows.append(('item',i,f'{i:02d}  '+lines[0],color))
+            for line in lines[1:]: rows.append(('cont',i,'      '+line,color))
+    fig.set_size_inches(13.5,max(6.0,.235*len(rows)+1.65))
+    fig.subplots_adjust(left=.085,right=.64,bottom=.17,top=.88)
+    key=fig.add_axes([.675,.17,.315,.71]); key.set_axis_off()
+    key.text(0,1.045,'異常項目｜相對改善優先分組',fontsize=12,fontweight='bold',va='bottom',transform=key.transAxes)
+    key_text={}
+    for j,(kind,i,label,color) in enumerate(rows):
+        t=key.text(0,1-(j+.5)/len(rows),label,fontsize=10.5 if kind=='header' else 10, fontweight='bold' if kind=='header' else 'normal',color=color if kind in ('header','item') else '#475569',va='center',transform=key.transAxes)
+        if kind=='item': key_text[i]=t
+    # Replace the original monochrome scatter, keeping every point's exact coordinates.
+    for artist in list(ax.collections): artist.remove()
+    for k,(_,color,_) in enumerate(IMPACT_GROUPS):
+        subset=[(x,y) for x,y,_ in ordered if impact_group(x,y,xmid,ymid)==k]
+        if subset: ax.scatter(*zip(*subset),s=36,color=color,edgecolors='white',linewidths=.5,zorder=4,clip_on=False)
+    fig.canvas.draw(); renderer=fig.canvas.get_renderer(); bounds=ax.get_window_extent(renderer)
+    occupied=[]
+    for x,y in groups:
+        px,py=ax.transData.transform((x,y)); occupied.append(Bbox.from_bounds(px-6,py-6,12,12))
+    fallback=False
+    for (x,y),ids in sorted(groups.items(),key=lambda item:(-item[0][1],item[0][0])):
+        color=IMPACT_GROUPS[impact_group(x,y,xmid,ymid)][1]
+        text='/'.join(f'{i:02d}' for i in ids)
+        ann=ax.annotate(text,(x,y),xytext=(0,10),textcoords='offset points',ha='center',va='center',fontsize=9,fontweight='bold',color=color,zorder=8,bbox=dict(boxstyle='round,pad=.2',fc='white',ec=color,lw=.7),arrowprops=dict(arrowstyle='-',color=color,lw=.65,shrinkA=3,shrinkB=4),annotation_clip=False)
+        found=False
+        for radius in (12,20,30,42,56,72,92,116,145,180,225,270):
+            for angle in (90,0,180,270,45,135,315,225):
+                rad=math.radians(angle); ann.set_position((radius*math.cos(rad),radius*math.sin(rad)))
+                ann.update_positions(renderer)
+                box=Text.get_window_extent(ann,renderer).expanded(1.35,1.55)
+                if bounds.contains(box.x0,box.y0) and bounds.contains(box.x1,box.y1) and not any(box.overlaps(b) for b in occupied):
+                    occupied.append(box); found=True; break
+            if found: break
+        if not found:
+            ann.remove(); fallback=True
+            for i in ids:
+                # Keep every item identifiable even when identical coordinates are extremely dense.
+                key_text[i].set_text(key_text[i].get_text()+f' [{x:.2f}%, {y:.2f}]')
+                key_text[i].set_fontsize(8)
+    ax.set_title(ax.get_title(),fontsize=14,pad=12)
+    fig.text(.085,.055,f'相對分組門檻：案件紀錄率中位數 {xmid:.2f}%｜平均停機中位數 {ymid:.2f} 分；等於門檻歸高側。',fontsize=10,color='#475569')
+    fig.text(.085,.023,'虛線非品質規格；同組依紀錄率、平均停機由高至低排序。停機為案件關聯，非單項異常造成。'+(' 未標號點可依右側座標對照。' if fallback else ''),fontsize=9,color='#475569')
+
+
 def chart_png(name,fig):
     import matplotlib; matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -1161,6 +1235,7 @@ def chart_png(name,fig):
         if any(f.name==font_name for f in font_manager.fontManager.ttflist): plt.rcParams['font.family']=font_name; break
     plt.rcParams['axes.unicode_minus']=False
     f,ax=plt.subplots(figsize=(8,3.8)); traces=list(fig.data); typ=traces[0].type if traces else ''
+    impact_labels=[]
     if (fig.layout.meta or {}).get('management_monthly') and traces:
         meta=fig.layout.meta; bar=traces[0]; xx=np.arange(len(bar.x)); yy=np.asarray(bar.y,dtype=float)
         f.set_size_inches(12,5.6); ax.bar(xx,yy,color=list(bar.marker.color),width=.70)
@@ -1192,9 +1267,13 @@ def chart_png(name,fig):
         if (fig.layout.meta or {}).get('fault_count'): ax.set_xlabel(str(fig.layout.xaxis.title.text or '異常發生次數'))
         else: ax.set_xticks([0,20,40,60,80,100]); ax.set_xticklabels(['0%','20%','40%','60%','80%','100%']); ax.set_xlabel('異常紀錄率')
     elif typ=='scatter' and all(getattr(t,'mode',None) in ('markers','markers+text') for t in traces):
+        is_impact=fig.layout.xaxis.title.text in ('異常案件率 (%)','異常案件紀錄率 (%)')
         for t in traces:
-            ax.scatter(t.x,t.y,label=t.name); 
-            for x,y,lab in zip(t.x,t.y,t.text if t.text is not None else ['']*len(t.x)): ax.annotate(str(lab),(x,y),xytext=(0,7),textcoords='offset points',ha='center',fontsize=7)
+            ax.scatter(t.x,t.y,label=t.name,color=getattr(t.marker,'color',None) or '#547a99',zorder=3)
+            for x,y,lab in zip(t.x,t.y,t.text if t.text is not None else ['']*len(t.x)):
+                if not lab or not np.isfinite(float(x)) or not np.isfinite(float(y)): continue
+                if is_impact: impact_labels.append((float(x),float(y),str(lab)))
+                else: ax.annotate(str(lab),(x,y),xytext=(0,7),textcoords='offset points',ha='center',fontsize=7)
         if fig.layout.xaxis.title.text in ('異常案件率 (%)','異常案件紀錄率 (%)'):
             from matplotlib.patches import Rectangle
             from matplotlib.ticker import PercentFormatter
@@ -1244,7 +1323,15 @@ def chart_png(name,fig):
             ax.text((a+b)/2,1.01,phase,transform=ax.get_xaxis_transform(),ha='center',va='bottom',fontsize=8,color=color)
     ax.set_ylabel(str(fig.layout.yaxis.title.text or '')) if not (typ=='bar' and getattr(traces[0],'orientation',None)=='h') else None; ax.set_title(name,pad=28 if (fig.layout.meta or {}).get('management_monthly') else 22 if (fig.layout.meta or {}).get('phase_groups') else 8); ax.grid(axis='y',alpha=.2); 
     if len(traces)>1 and typ!='box': ax.legend(fontsize=7)
-    f.tight_layout(); reduce_export_label_overlap(f,ax); b=io.BytesIO(); f.savefig(b,format='png',dpi=240 if (fig.layout.meta or {}).get('management_monthly') else 180,bbox_inches='tight'); plt.close(f); b.seek(0); return b.getvalue()
+    if impact_labels:
+        # Static export: numbered points plus a separately spaced label key. No labels are dropped.
+        meta=fig.layout.meta or {}
+        xmid=float(meta.get('impact_xmid',np.median([p[0] for p in impact_labels])))
+        ymid=float(meta.get('impact_ymid',np.median([p[1] for p in impact_labels])))
+        draw_impact_export_labels(f,ax,impact_labels,xmid,ymid)
+    else:
+        f.tight_layout(); reduce_export_label_overlap(f,ax)
+    b=io.BytesIO(); f.savefig(b,format='png',dpi=240 if impact_labels or (fig.layout.meta or {}).get('management_monthly') else 180,bbox_inches='tight'); plt.close(f); b.seek(0); return b.getvalue()
 
 def word_bytes_v25(sections, figures, settings, pngs):
     from docx import Document
@@ -1388,7 +1475,7 @@ def style_chart(name, fig):
         for t in bars:
             t.update(textfont=dict(size=12),outsidetextfont=dict(size=12),textposition='none')
     hidden=0
-    if traces and not bars and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
+    if traces and not bars and not (fig.layout.meta or {}).get('impact_priority') and all(t.type=='scatter' and 'lines' not in (t.mode or '') for t in traces):
         hidden=_scatter_labels(fig,width,height)
     meta=dict(fig.layout.meta or {}); meta.update(viewport_fit=True,hidden_scatter_labels=hidden,legend_slot=entry,legend_count=len(legend_names),legend_base_top=base_top); fig.update_layout(meta=meta)
     return fig
@@ -2047,7 +2134,7 @@ def repeated_batch_view(frame):
     return frame.loc[frame['重複異常'].eq('是'),BATCH_MAIN_COLS].copy()
 
 TREND_MAIN_COLS=['期間','改善階段','面漆可評估案件','異常案件','案件發生率 (%)','首試有效案件','首試異常案件','首試異常率 (%)']
-IMPACT_NOTE='異常案件率＝該異常去重案件／當期面漆可評估案件×100%；虛線為圖中各異常項目之案件率及平均停機中位數，僅供相對優先排序，右上區優先檢視，非品質規格。停機及退料為案件關聯，非單項異常造成之時間或因果；不可跨項目加總。未記錄不等於合格。'
+IMPACT_NOTE='異常案件率＝該異常去重案件／當期面漆可評估案件×100%；虛線為圖中各異常項目之案件率及平均停機中位數，僅供相對優先分組，等於門檻歸高側；依優先改善、重點關注、降低發生率、持續觀察排列，同組依案件率及平均停機由高至低排序，非品質規格。停機及退料為案件關聯，非單項異常造成之時間或因果；不可跨項目加總。未記錄不等於合格。'
 TASK3_NOTE='案件發生率為面漆異常紀錄案件／面漆可評估案件；首試異常率為首試有該類紀錄案件／面漆可評估且首次結果已知案件。未記錄不等於合格；分群非根因判定。'
 METHODS=pd.concat([METHODS,pd.DataFrame([('Task 3 指標',TASK3_NOTE)],columns=METHODS.columns)],ignore_index=True)
 GROUPS3=['膜厚與流變相關','表面外觀缺陷','色差與光澤','物性／塗料／設備']
@@ -2095,10 +2182,11 @@ def task3_new(g,faults,assess,ledger,phases,windows,overall,typ,full_audit=True)
         xmid=float(plot['異常案件率 (%)'].median()); ymid=float(plot['平均停機(分)'].median())
         xmax=min(100,max(5,float(plot['異常案件率 (%)'].max())*1.28)); ymax=max(10,float(plot['平均停機(分)'].max())*1.28)
         fig=go.Figure(go.Scatter(x=plot['異常案件率 (%)'],y=plot['平均停機(分)'],text=plot['異常項目'],mode='markers+text',textposition='top center',customdata=plot[['異常案件數','面漆可評估案件數','停機有效件數','退料件數']],hovertemplate='%{text}<br>異常案件紀錄率：%{x:.2f}%（%{customdata[0]}/%{customdata[1]}件）<br>平均停機：%{y:.2f} 分（有效 %{customdata[2]} 件）<br>退料／推定退料：%{customdata[3]} 件<extra></extra>',marker=dict(size=9,color='#547a99')))
-        for x0,x1,y0,y1,color in [(0,xmid,0,ymid,'#68a589'),(xmid,xmax,0,ymid,'#e5aa44'),(0,xmid,ymid,ymax,'#e5aa44'),(xmid,xmax,ymid,ymax,'#d75a51')]:
+        for x0,x1,y0,y1,color in [(0,xmid,0,ymid,IMPACT_GROUPS[3][1]),(xmid,xmax,0,ymid,IMPACT_GROUPS[2][1]),(0,xmid,ymid,ymax,IMPACT_GROUPS[1][1]),(xmid,xmax,ymid,ymax,IMPACT_GROUPS[0][1])]:
             fig.add_shape(type='rect',x0=x0,x1=x1,y0=y0,y1=y1,fillcolor=color,opacity=.09,line_width=0,layer='below')
+        fig.data[0].marker.color=[IMPACT_GROUPS[impact_group(float(x),float(y),xmid,ymid)][1] for x,y in zip(plot['異常案件率 (%)'],plot['平均停機(分)'])]
         fig.add_vline(x=xmid,line_dash='dash',line_color='#8996a3'); fig.add_hline(y=ymid,line_dash='dash',line_color='#8996a3')
-        fig.update_layout(xaxis_title='異常案件紀錄率 (%)',yaxis_title='平均停機時間 (分)',showlegend=False)
+        fig.update_layout(xaxis_title='異常案件紀錄率 (%)',yaxis_title='平均停機時間 (分)',showlegend=False,meta=dict(impact_priority=True,impact_xmid=xmid,impact_ymid=ymid))
         fig.update_xaxes(range=[0,xmax],ticksuffix='%'); fig.update_yaxes(range=[0,ymax]); figs[typ+'｜異常項目與停機時間分析']=fig
 
     j=f.merge(ledger[['事件編號','試塗序次','面漆代碼','本次面漆批號','納入批號統計']],on=['事件編號','試塗序次'],how='left'); valid=j['定位']&j['納入批號統計'].eq(True); good=j[valid]; batch=good.groupby(['面漆代碼','本次面漆批號','異常內容']).agg(異常次數=('事件編號','size'),異常案件=('事件編號','nunique')).reset_index().sort_values('異常次數',ascending=False)
@@ -2590,6 +2678,19 @@ def main():
     def show_fig(name,fig):
         figures[name]=style_chart(name,fig)
         if not render: return
+        if (fig.layout.meta or {}).get('impact_priority'):
+            png=chart_png(name,fig)
+            st.image(png,use_container_width=True)
+            st.download_button('下載分組圖表 PNG',png,file_name=name+'.png',mime='image/png',key='impact_png_'+name)
+            # Keep original interactive data access as an optional separate view.
+            with st.expander('互動資料點（滑鼠查看詳細數據）'):
+                interactive=go.Figure(fig)
+                for trace in interactive.data: trace.update(mode='markers')
+                interactive.update_layout(width=None,autosize=True)
+                st.plotly_chart(interactive,use_container_width=True,config={'displaylogo':False,'responsive':True},key='chart_'+name)
+                if st.checkbox('準備下載互動圖表 HTML',key='prepare_html_'+name):
+                    st.download_button('下載互動圖表 HTML',chart_html(interactive,name),file_name=name+'.html',key='html_'+name)
+            return
         # Native Streamlit Plotly rendering: one shared frontend runtime, no iframe/observer loop.
         view=go.Figure(fig)
         view.update_layout(width=None,autosize=True)
