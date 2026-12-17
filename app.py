@@ -4,7 +4,7 @@ import re, io, unicodedata, hashlib, json, datetime as dt
 import numpy as np
 import pandas as pd
 
-APP_VERSION='V53.4'
+APP_VERSION='V53.5'
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
 NORMAL='一般訂單'; MULTI='多PASS訂單'; UNKNOWN='未確認'
 A='改善前'; B='改善後'; C='全面改善後'
@@ -1154,21 +1154,32 @@ def reason_table(d, phases):
     return pd.DataFrame(out)
 
 IMPACT_GROUPS = (
-    ('優先改善', '#b74747', '高紀錄率／長停機'),
-    ('重點關注', '#9a741b', '低紀錄率／長停機'),
-    ('降低發生率', '#b97826', '高紀錄率／短停機'),
-    ('持續觀察', '#247961', '低紀錄率／短停機'),
+    ('優先改善', '#b74747', '異常較頻繁／停機較長'),
+    ('重點關注', '#9a741b', '異常較少／停機較長'),
+    ('降低發生率', '#b97826', '異常較頻繁／停機較短'),
+    ('持續觀察', '#247961', '異常較少／停機較短'),
 )
 
+def impact_thresholds(points):
+    """Independent reference limits from finite, paired defect-level observations."""
+    a=np.asarray(points,dtype=float).reshape(-1,2)
+    a=a[np.isfinite(a).all(axis=1)]
+    n=len(a); k=n//10
+    if not n: return np.nan,np.nan,'資料不足',n,k
+    rates=np.sort(a[:,0])
+    xcut=float(rates[k:n-k].mean()) if k else float(np.median(rates))
+    return xcut,float(np.median(a[:,1])),('10%截尾平均值（每端）' if k else '中位數（項目少於10）'),n,k
+
+
 def impact_group(x, y, xmid, ymid):
-    # A point on a median reference line belongs to the high side.
+    # A point on either reference line belongs to the high side.
     return (0 if x >= xmid else 1) if y >= ymid else (2 if x >= xmid else 3)
 
 def impact_order(points, xmid, ymid):
     return sorted(points, key=lambda p:(impact_group(p[0],p[1],xmid,ymid),-p[0],-p[1],p[2]))
 
 def draw_impact_export_labels(fig, ax, points, xmid, ymid):
-    """True coordinates, median-based grouping, and a collision-tested numbered key."""
+    """True coordinates, independent robust reference grouping, and a collision-tested numbered key."""
     from matplotlib.transforms import Bbox
     from matplotlib.text import Text
     from collections import defaultdict
@@ -1223,7 +1234,8 @@ def draw_impact_export_labels(fig, ax, points, xmid, ymid):
                 key_text[i].set_text(key_text[i].get_text()+f' [{x:.2f}%, {y:.2f}]')
                 key_text[i].set_fontsize(8)
     ax.set_title(ax.get_title(),fontsize=14,pad=12)
-    fig.text(.085,.055,f'相對分組門檻：案件紀錄率中位數 {xmid:.2f}%｜平均停機中位數 {ymid:.2f} 分；等於門檻歸高側。',fontsize=10,color='#475569')
+    _,_,method,n,k=impact_thresholds([(p[0],p[1]) for p in points])
+    fig.text(.085,.055,f'X：{method} {xmid:.2f}%（N={n}，每端截尾{k}項）｜Y：中位數 {ymid:.2f} 分；等於門檻歸高側。',fontsize=10,color='#475569')
     fig.text(.085,.023,'虛線非品質規格；同組依紀錄率、平均停機由高至低排序。停機為案件關聯，非單項異常造成。'+(' 未標號點可依右側座標對照。' if fallback else ''),fontsize=9,color='#475569')
 
 
@@ -1326,8 +1338,9 @@ def chart_png(name,fig):
     if impact_labels:
         # Static export: numbered points plus a separately spaced label key. No labels are dropped.
         meta=fig.layout.meta or {}
-        xmid=float(meta.get('impact_xmid',np.median([p[0] for p in impact_labels])))
-        ymid=float(meta.get('impact_ymid',np.median([p[1] for p in impact_labels])))
+        xc,yc,_,_,_=impact_thresholds([(p[0],p[1]) for p in impact_labels])
+        xmid=float(meta.get('impact_xmid',xc))
+        ymid=float(meta.get('impact_ymid',yc))
         draw_impact_export_labels(f,ax,impact_labels,xmid,ymid)
     else:
         f.tight_layout(); reduce_export_label_overlap(f,ax)
@@ -2134,9 +2147,9 @@ def repeated_batch_view(frame):
     return frame.loc[frame['重複異常'].eq('是'),BATCH_MAIN_COLS].copy()
 
 TREND_MAIN_COLS=['期間','改善階段','面漆可評估案件','異常案件','案件發生率 (%)','首試有效案件','首試異常案件','首試異常率 (%)']
-IMPACT_NOTE='異常案件率＝該異常去重案件／當期面漆可評估案件×100%；虛線為圖中各異常項目之案件率及平均停機中位數，僅供相對優先分組，等於門檻歸高側；依優先改善、重點關注、降低發生率、持續觀察排列，同組依案件率及平均停機由高至低排序，非品質規格。停機及退料為案件關聯，非單項異常造成之時間或因果；不可跨項目加總。未記錄不等於合格。'
+IMPACT_NOTE='異常案件率＝該異常去重案件／當期面漆可評估案件×100%；虛線：X為當期有效異常項目案件率的每端10%截尾平均值（每端截尾數向下取整；不足10項改採中位數），Y為各項平均停機時間的中位數；截尾僅用於計算門檻，不刪除圖中資料，僅供相對優先分組，等於門檻歸高側；依優先改善、重點關注、降低發生率、持續觀察排列，同組依案件率及平均停機由高至低排序，非品質規格。停機及退料為案件關聯，非單項異常造成之時間或因果；不可跨項目加總。未記錄不等於合格。'
 TASK3_NOTE='案件發生率為面漆異常紀錄案件／面漆可評估案件；首試異常率為首試有該類紀錄案件／面漆可評估且首次結果已知案件。未記錄不等於合格；分群非根因判定。'
-METHODS=pd.concat([METHODS,pd.DataFrame([('Task 3 指標',TASK3_NOTE)],columns=METHODS.columns)],ignore_index=True)
+METHODS=pd.concat([METHODS,pd.DataFrame([('Task 3 指標',TASK3_NOTE),('改善優先分組',IMPACT_NOTE)],columns=METHODS.columns)],ignore_index=True)
 GROUPS3=['膜厚與流變相關','表面外觀缺陷','色差與光澤','物性／塗料／設備']
 def mechanism3(cat):
     if cat.startswith(('膜厚','黏度')) or cat=='流動性不佳': return GROUPS3[0]
@@ -2178,16 +2191,20 @@ def task3_new(g,faults,assess,ledger,phases,windows,overall,typ,full_audit=True)
     if not pareto_faults.empty: figs[typ+'｜面漆異常 Pareto']=fault_pareto_fig(pareto_faults)
     plot=impact.dropna(subset=['異常案件率 (%)','平均停機(分)'])
     if not plot.empty:
-        # Descriptive median reference lines, not quality specifications.
-        xmid=float(plot['異常案件率 (%)'].median()); ymid=float(plot['平均停機(分)'].median())
+        # Current-phase descriptive limits, not quality specifications.
+        xmid,ymid,xmethod,n,k=impact_thresholds(plot[['異常案件率 (%)','平均停機(分)']].to_numpy())
         xmax=min(100,max(5,float(plot['異常案件率 (%)'].max())*1.28)); ymax=max(10,float(plot['平均停機(分)'].max())*1.28)
         fig=go.Figure(go.Scatter(x=plot['異常案件率 (%)'],y=plot['平均停機(分)'],text=plot['異常項目'],mode='markers+text',textposition='top center',customdata=plot[['異常案件數','面漆可評估案件數','停機有效件數','退料件數']],hovertemplate='%{text}<br>異常案件紀錄率：%{x:.2f}%（%{customdata[0]}/%{customdata[1]}件）<br>平均停機：%{y:.2f} 分（有效 %{customdata[2]} 件）<br>退料／推定退料：%{customdata[3]} 件<extra></extra>',marker=dict(size=9,color='#547a99')))
         for x0,x1,y0,y1,color in [(0,xmid,0,ymid,IMPACT_GROUPS[3][1]),(xmid,xmax,0,ymid,IMPACT_GROUPS[2][1]),(0,xmid,ymid,ymax,IMPACT_GROUPS[1][1]),(xmid,xmax,ymid,ymax,IMPACT_GROUPS[0][1])]:
             fig.add_shape(type='rect',x0=x0,x1=x1,y0=y0,y1=y1,fillcolor=color,opacity=.09,line_width=0,layer='below')
         fig.data[0].marker.color=[IMPACT_GROUPS[impact_group(float(x),float(y),xmid,ymid)][1] for x,y in zip(plot['異常案件率 (%)'],plot['平均停機(分)'])]
         fig.add_vline(x=xmid,line_dash='dash',line_color='#8996a3'); fig.add_hline(y=ymid,line_dash='dash',line_color='#8996a3')
-        fig.update_layout(xaxis_title='異常案件紀錄率 (%)',yaxis_title='平均停機時間 (分)',showlegend=False,meta=dict(impact_priority=True,impact_xmid=xmid,impact_ymid=ymid))
+        fig.update_layout(xaxis_title='異常案件紀錄率 (%)',yaxis_title='平均停機時間 (分)',showlegend=False,meta=dict(impact_priority=True,impact_xmid=xmid,impact_ymid=ymid,impact_xmethod=xmethod,impact_n=n,impact_trim_k=k))
         fig.update_xaxes(range=[0,xmax],ticksuffix='%'); fig.update_yaxes(range=[0,ymax]); figs[typ+'｜異常項目與停機時間分析']=fig
+
+    xc,yc,xmethod,n,k=impact_thresholds(plot[['異常案件率 (%)','平均停機(分)']].to_numpy())
+    impact['X分界 (%)']=xc; impact['Y分界 (分)']=yc; impact['X分界方法']=xmethod; impact['有效異常項目數']=n; impact['每端截尾項目數']=k
+    impact['改善優先分組']=[IMPACT_GROUPS[impact_group(x,y,xc,yc)][0] if np.isfinite([x,y,xc,yc]).all() else '資料不足' for x,y in zip(impact['異常案件率 (%)'],impact['平均停機(分)'])]
 
     j=f.merge(ledger[['事件編號','試塗序次','面漆代碼','本次面漆批號','納入批號統計']],on=['事件編號','試塗序次'],how='left'); valid=j['定位']&j['納入批號統計'].eq(True); good=j[valid]; batch=good.groupby(['面漆代碼','本次面漆批號','異常內容']).agg(異常次數=('事件編號','size'),異常案件=('事件編號','nunique')).reset_index().sort_values('異常次數',ascending=False)
     exposure=ledger[ledger['事件編號'].isin(g['事件編號'])&ledger['納入批號統計'].eq(True)].groupby(['面漆代碼','本次面漆批號']).agg(已確認批號試塗次數=('事件編號','size')).reset_index()
@@ -2884,8 +2901,10 @@ def main():
         st.subheader('後續優先改善方向')
         nt=chosen['new']['tables']['異常營運衝擊']; valid=nt.dropna(subset=['異常案件率 (%)','平均停機(分)'])
         if not valid.empty:
-            hi=valid[(valid['異常案件率 (%)']>=valid['異常案件率 (%)'].median())&(valid['平均停機(分)']>=valid['平均停機(分)'].median())]
-            st.write('優先核對（相對高頻且停機較長）：'+'、'.join(hi['異常項目']) if not hi.empty else '無同時達兩項中位數之異常；請分別檢視頻率及停機。')
+            xc,yc,xmethod,n,k=impact_thresholds(valid[['異常案件率 (%)','平均停機(分)']].to_numpy())
+            hi=valid[(valid['異常案件率 (%)']>=xc)&(valid['平均停機(分)']>=yc)]
+            st.caption(f'X：{xmethod} {xc:.2f}%｜Y：中位數 {yc:.2f} 分（有效異常項目 {n}，每端截尾 {k} 項）')
+            st.write('優先核對（相對高頻且停機較長）：'+'、'.join(hi['異常項目']) if not hi.empty else '無同時達兩項分組門檻之異常；請分別檢視頻率及停機。')
             for name,fig in chosen['new']['figs'].items():
                 if '異常項目與停機時間分析' in name and fig.data: show_fig(name,fig)
         else: st.info('無足夠資料判定優先項目。')
