@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–3 V17.0'
+APP_VERSION='Task1–3 V18.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2336,6 +2336,105 @@ def monthly_trial_fig(go,monthly,phases,scope,order_type):
     fig.update_yaxes(title='次',range=[0,max(2,ymax*1.25)],dtick=max(1,int(np.ceil(ymax/10))),rangemode='tozero')
     return fig
 
+DOWNTIME_TOTAL='月別總停機時間 (min)'
+DOWNTIME_PER_TRIAL='每次試塗平均停機時間 (min/次)'
+MONTHLY_DOWNTIME_NOTE='總停機：依案件生產日期歸入月份，彙總有效整筆停機分鐘，每案件在同一範圍只計一次。面漆／底漆為有該層相關試塗的案件整筆停機，非各塗層獨占時間；雙層可能重疊，不可相加。部分時間缺漏僅彙總已知值；全部缺漏不以0代替。有已知試塗且無該層已定位相關案件時，該層關聯總停機顯示0。總停機虛線為有效月份月均；每次平均＝同時具有效停機及已知實際試塗筆數的案件總停機÷該等案件全部實際試塗次數，虛線為階段加權平均；非逐次實測或塗層獨占時間。'
+
+def monthly_downtime(g,tq,phases):
+    """Use event-level recorded downtime exactly once per selected scope.
+    Preserve missing values and keep per-trial denominator paired with its
+    valid-time numerator. Do not allocate event time to individual coats."""
+    cols=['範圍','改善階段','月份','相關案件數','停機有效案件數','停機缺漏案件數',
+          '月別總停機時間 (min)','可配對停機分鐘','可配對實際試塗次數','每次試塗平均停機時間 (min/次)']
+    e=g.drop_duplicates('事件編號').copy()
+    e=e[e['改善階段'].isin(phases)&e[DATE].notna()].copy()
+    if e.empty: return pd.DataFrame(columns=cols)
+    e['月份']=pd.to_datetime(e[DATE]).dt.to_period('M').astype(str)
+    e['_minutes']=pd.to_numeric(e[MIN],errors='coerce')
+    e.loc[~np.isfinite(e['_minutes'])|e['_minutes'].lt(0),'_minutes']=np.nan
+    b=tq['逐次異常明細'].drop_duplicates(TRIAL_KEY)
+    b=b[b['事件編號'].isin(e['事件編號'])]
+    count=b.groupby('事件編號').size()
+    e['_known_trials']=e['事件編號'].map(count).fillna(0).astype(int)
+    f=tq['已定位異常來源']
+    ids={label:set(f[f['異常塗層'].isin(TRIAL_LAYERS[label])]['事件編號']) for label in MAIN_COATS}
+    rows=[]
+    for (phase,month),em in e.groupby(['改善階段','月份'],sort=False):
+        for scope in [MONTHLY_SCOPE_ALL,*MAIN_COATS]:
+            h=em if scope==MONTHLY_SCOPE_ALL else em[em['事件編號'].isin(ids[scope])]
+            timed=h[h['_minutes'].notna()]
+            paired=timed[timed['_known_trials'].gt(0)]
+            known_trials=int(paired['_known_trials'].sum())
+            total=float(timed['_minutes'].sum()) if len(timed) else (0. if h.empty and em['_known_trials'].sum()>0 else np.nan)
+            paired_time=float(paired['_minutes'].sum()) if known_trials else np.nan
+            rows.append({'範圍':scope,'改善階段':phase,'月份':month,'相關案件數':len(h),
+                         '停機有效案件數':len(timed),'停機缺漏案件數':len(h)-len(timed),
+                         DOWNTIME_TOTAL:total,'可配對停機分鐘':paired_time,'可配對實際試塗次數':known_trials,
+                         DOWNTIME_PER_TRIAL:paired_time/known_trials if known_trials else np.nan})
+    return pd.DataFrame(rows,columns=cols).sort_values(['範圍','月份','改善階段'],kind='stable').reset_index(drop=True)
+
+def monthly_downtime_summary(monthly,phases):
+    rows=[]
+    for scope in [MONTHLY_SCOPE_ALL,*MAIN_COATS]:
+        for phase in phases:
+            h=monthly[monthly['範圍'].eq(scope)&monthly['改善階段'].eq(phase)]
+            valid=h[DOWNTIME_TOTAL].dropna()
+            total=float(valid.sum()) if len(valid) else np.nan
+            n=int(h['可配對實際試塗次數'].sum())
+            paired=float(h['可配對停機分鐘'].sum()) if n else np.nan
+            rows.append({'範圍':scope,'改善階段':phase,'有效停機月份數':len(valid),
+                         '停機分鐘合計':total,'月均停機分鐘':total/len(valid) if len(valid) else np.nan,
+                         '可配對停機分鐘':paired,'可配對實際試塗次數':n,
+                         '每次試塗加權平均停機 (min/次)':paired/n if n else np.nan})
+    return pd.DataFrame(rows)
+
+def monthly_downtime_fig(go,monthly,phases,scope,order_type,metric=DOWNTIME_TOTAL):
+    data=monthly[monthly['範圍'].eq(scope)].copy()
+    if data.empty or not data[metric].notna().any(): return None
+    rank={p:i for i,p in enumerate(phases)}
+    data['_rank']=data['改善階段'].map(rank)
+    data=data.sort_values(['月份','_rank'],kind='stable').reset_index(drop=True)
+    data['x']=np.arange(len(data))
+    colors=['#64748b','#d79b3e'] if len(phases)==2 else ['#64748b','#3087a8','#d79b3e']
+    per_trial=metric==DOWNTIME_PER_TRIAL
+    fig=go.Figure(); subtitles=[]
+    for phase,color in zip(phases,colors):
+        h=data[data['改善階段'].eq(phase)]
+        valid=h[h[metric].notna()]
+        if valid.empty:
+            subtitles.append(f'{phase}：無有效停機紀錄')
+            continue
+        values=valid[metric]
+        if per_trial:
+            total_minutes=float(valid['可配對停機分鐘'].sum())
+            n=int(valid['可配對實際試塗次數'].sum())
+            avg=total_minutes/n
+            subtitles.append(f'{phase} 加權平均 {avg:.2f} min/次（N={n}次）')
+        else:
+            total_minutes=float(values.sum()); avg=float(values.mean())
+            subtitles.append(f'{phase} 月均 {avg:.2f} min（合計 {total_minutes:.2f} min）')
+        unit='min/次' if per_trial else 'min'
+        fig.add_bar(x=valid['x'],y=values,name=phase,marker_color=color,width=.68,
+                    text=[f'{v:.2f}' for v in values],textposition='outside',cliponaxis=False,
+                    customdata=valid[['月份','改善階段','停機有效案件數','停機缺漏案件數','可配對實際試塗次數']].to_numpy(),
+                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>停機：%{y:.2f} '+unit+
+                    '<br>有效停機案件：%{customdata[2]}<br>停機缺漏案件：%{customdata[3]}<br>可配對試塗次數：%{customdata[4]}<extra></extra>')
+        fig.add_shape(type='line',x0=float(h['x'].min())-.43,x1=float(h['x'].max())+.43,
+                      y0=avg,y1=avg,line=dict(color=color,dash='dash',width=1.5),layer='above')
+    labels=[v[2:].replace('-','/') for v in data['月份']]
+    for i,row in data.iterrows():
+        if data['月份'].eq(row['月份']).sum()>1: labels[i]+='｜'+row['改善階段']
+    ymax=max(1.,float(data[metric].max()))
+    title='月別每次試塗平均停機時間（估算）' if per_trial else '月別總停機時間'
+    if scope!=MONTHLY_SCOPE_ALL and not per_trial: title='月別關聯總停機時間'
+    fig.update_layout(title=dict(text=f'{order_type}｜{scope}｜{title}<br><sup>'+ '　｜　'.join(subtitles)+'</sup>',x=.5,xanchor='center'),
+                      template='plotly_white',height=470,barmode='overlay',showlegend=False,
+                      margin=dict(t=100,b=105,l=65,r=28),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
+    fig.update_xaxes(tickmode='array',tickvals=data['x'].tolist(),ticktext=labels,tickangle=-45,
+                     range=[-.6,len(data)-.4],title='紀錄月份（非等時間距；缺漏不補0）',automargin=True)
+    fig.update_yaxes(title='min/次' if per_trial else 'min',range=[0,max(2,ymax*1.25)],rangemode='tozero')
+    return fig
+
 def coating_efficiency(g,tq,phases):
     base=tq['逐次異常明細']
     faults=tq['已定位異常來源']
@@ -2377,8 +2476,10 @@ def coating_efficiency(g,tq,phases):
             a=by.loc[phases[0],metric]; z=by.loc[phases[-1],metric]
             compare.append({'塗層':label,'指標':metric,phases[0]:a,phases[-1]:z,'改善幅度 (%)':100*(a-z)/a if pd.notna(a) and pd.notna(z) and a>0 else np.nan})
     monthly_counts=monthly_trial_counts(tq,phases)
+    downtime=monthly_downtime(g,tq,phases)
     return {'Task2_塗層效率':frame,'Task2_整體效率':pd.DataFrame(overall),'Task2_月別效率':pd.DataFrame(monthly),'Task2_改善幅度':pd.DataFrame(compare),
-            'Task2_月別實際試塗':monthly_counts,'Task2_階段月均試塗':monthly_trial_summary(monthly_counts,phases)}
+            'Task2_月別實際試塗':monthly_counts,'Task2_階段月均試塗':monthly_trial_summary(monthly_counts,phases),
+            'Task2_月別停機時間':downtime,'Task2_階段月均停機':monthly_downtime_summary(downtime,phases)}
 
 def coating_quality(tq,phases):
     b=tq['逐次異常明細']; f=tq['已定位異常來源']; out=[]
@@ -2584,6 +2685,16 @@ def task2_view(st,go,g,tq,phases,eff):
         st.caption(MONTHLY_NOTE)
         with st.expander('月別實際試塗次數明細'):
             st.dataframe(monthly[monthly['範圍'].eq(scope)].drop(columns='範圍'),hide_index=True,use_container_width=True)
+    st.subheader('月別停機時間')
+    downtime=eff['Task2_月別停機時間']
+    metric=st.radio('停機統計方式',[DOWNTIME_TOTAL,DOWNTIME_PER_TRIAL],horizontal=True,key='t2_month_downtime_metric')
+    fig=monthly_downtime_fig(go,downtime,phases,scope,order_type,metric)
+    if fig is None: st.info('無有效停機時間紀錄。')
+    else:
+        st.plotly_chart(fig,use_container_width=True,key='t2_month_downtime',config={'displaylogo':False,'toImageButtonOptions':{'format':'png','filename':'月別停機時間','scale':2}})
+        st.caption(MONTHLY_DOWNTIME_NOTE)
+        with st.expander('月別停機明細'):
+            st.dataframe(downtime[downtime['範圍'].eq(scope)].drop(columns='範圍').round(2),hide_index=True,use_container_width=True)
     st.subheader(label+'｜關聯停機時間')
     st.dataframe(q[['改善階段','相關案件數','停機有效相關案件','關聯總停機 (min)','關聯平均停機 (min/件)','關聯最長停機 (min)']].round(2),hide_index=True,use_container_width=True)
     phase_metric_chart(st,go,q,phases,'關聯平均停機 (min/件)','每件關聯平均停機時間','t2_downtime')
