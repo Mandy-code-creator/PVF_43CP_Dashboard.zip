@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1 V1.0'
+APP_VERSION='Task1 V2.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -937,6 +937,56 @@ def fault_segments(text):
     return out
 
 
+
+# Nominal specification is not a lower control/specification limit.
+# In absence of an explicit tolerance, only a substantial nominal shortfall
+# supports a tentative layer classification, and only when the operator records
+# a thickness-shortage fault in the SAME trial. Never create an NG from numbers.
+PRIMER_INFERENCE_SHORTFALL=0.20
+THICKNESS_NUMBER=r'\d+(?:\.\d+)?'
+THICKNESS_UNIT=r'(?:um|μm|µm)'
+FRONT_PAIR_RE=re.compile(
+    r'(?<!背)(?:正面漆|面漆)\s*[:：]?[^\n;；。()]{0,85}?\(\s*'
+    r'('+THICKNESS_NUMBER+r')\s*(?:'+THICKNESS_UNIT+r')?\s*\+\s*'
+    r'('+THICKNESS_NUMBER+r')\s*(?:'+THICKNESS_UNIT+r')?\s*\)', re.I)
+PRIMER_VALUE_RE=re.compile(
+    r'(?<![背面])(?:正面底漆|正底漆|面底漆|底漆|面底|正底)\s*(?:膜厚)?\s*[:：=]?\s*'
+    r'('+THICKNESS_NUMBER+r')\s*'+THICKNESS_UNIT+r'(?![A-Za-z0-9])',re.I)
+
+def front_nominal_pairs(text):
+    # Restrict the pair to the job header, not adjustments or later trial measurements.
+    t=norm(text); chunks=fault_segments(t)
+    hdr=chunks[0][1] if chunks and chunks[0][0] is None else ''
+    vals={(float(m.group(1)),float(m.group(2))) for m in FRONT_PAIR_RE.finditer(hdr)}
+    return {pair for pair in vals if pair[0]>0 and pair[1]>0}
+
+def front_primer_values(segment):
+    t=norm(segment)
+    return {float(m.group(1)) for m in PRIMER_VALUE_RE.finditer(t) if not re.search(r'(?:背面|背)\s*$',t[max(0,m.start()-6):m.start()])}
+
+def nominal_primer_shortage(segment, clause, match, scope_nominals):
+    """Return (layer override or None, evidence). Direct fault layer wins.
+    A paired nominal 20+10 means nominal top/primer only for a front coat header.
+    Treat generic thickness shortage as a potential primer issue, not proof of
+    root cause; if the evidence is inadequate, leave the layer unresolved.
+    """
+    prefix=clause[:match.start()]
+    explicit=re.search(r'(?:背面底漆|背底漆|正面底漆|正底漆|面底漆|背面漆|背漆|正面漆|面漆|底漆)\s*(?:的|之)?\s*$',prefix)
+    if explicit or '總膜厚' in match.group() or re.search(r'正面(?:漆)?總膜厚',clause):
+        return None,''
+    # Only one unambiguous actual value in this trial; don't use future values.
+    measured=front_primer_values(segment)
+    if not measured and not scope_nominals:
+        return None,''
+    if len(scope_nominals)!=1 or len(measured)!=1:
+        return '塗層未確認','膜厚不足未明示層別；缺單一正面雙層規格或本次底漆實測，待核對'
+    top,primer=next(iter(scope_nominals)); value=next(iter(measured))
+    delta=(primer-value)/primer
+    if delta+1e-12>=PRIMER_INFERENCE_SHORTFALL:
+        return '底漆',f'合理推定：正面名目規格{top:g}+{primer:g}um，本次底漆{value:g}um（低於名目{delta*100:.2f}%），且同次紀錄膜厚不足；非確認規格下限或唯一根因'
+    return '塗層未確認',f'正面名目規格{top:g}+{primer:g}um，本次底漆{value:g}um；未達暫定明顯短少判定條件或無明示層別，待核對'
+
+
 def extract_faults(events, links, detail=None):
     """One event × observed attempt × layer × specific defect; unresolved ordinal is not a counted attempt."""
     rows=[]; assessments=[]
@@ -945,9 +995,13 @@ def extract_faults(events, links, detail=None):
         eid=event['事件編號']; src=links[links['事件編號'].eq(eid)]; materials=layer_materials(event,src); items=[]
         observed=sorted(int(n) for e,n in observations if e==eid and pd.notna(n))
         last=observed[-1] if observed else None
+        event_nominals=set().union(*(front_nominal_pairs(t) for t in src[REMARK]))
         for _,r in src.iterrows():
             if not bool(r.get('計入試塗停機',True)): continue
             scope_layer=single_trial_layer(r[REMARK],materials,src)
+            row_nominals=front_nominal_pairs(r[REMARK])
+            if not row_nominals and len(event_nominals)==1 and ' / ' not in materials['面漆'][0]:
+                row_nominals=event_nominals
             ordinal_map=json.loads(r.get('原始次序對照') or '{}') if isinstance(r.get('原始次序對照'),str) else {}
             for n,segment0 in fault_segments(current_trial_text(r[REMARK])):
                 if n is not None and str(n) in ordinal_map: n=ordinal_map[str(n)]
@@ -978,6 +1032,10 @@ def extract_faults(events, links, detail=None):
                                 if re.search(r'(?:無|沒有|未出現|未發現|未見|無明顯|未有)[^,，。;；]{0,7}$',before): continue
                                 if re.match(r'\s*(?:OK|正常|符合|已改善|消失|可接受)',tail,re.I): continue
                                 if category in SURFACE_DEFECTS and re.search(r'龜裂\s*\d+T|脫漆\s*\d+T',clause,re.I) and 'NG' not in clause: continue
+                                # Do not let a preceding measured property steal another property's defect.
+                                # E.g. 光澤24.4GU(膜厚不足NG) is not 光澤不足.
+                                if category.startswith('光澤') and re.search(r'膜厚|色差|黏度|粘度|底漆',m.group()): continue
+                                if category.startswith('膜厚') and re.search(r'光澤|色差|黏度|粘度',m.group()): continue
                                 if category=='光澤過高' and re.search(r'勿超過|不得超過|不可超過|上限勿',m.group()): continue
                                 if category=='刮傷' and re.search(r'是否可覆蓋|試覆塗前一班|因生產時',clause): continue
                                 if category=='輥痕' and re.search(r'前一班輥痕缺陷|因生產訂單',clause): continue
@@ -1010,6 +1068,13 @@ def extract_faults(events, links, detail=None):
                                 targets=list(dict.fromkeys([(layer_name(ls[-2].group()),False),(layer,inferred)]))
                             # Front-side result is not automatically top coat unless there is a unique top-coat test scope.
                             targets=[('面漆',True) if lay=='正面（層別未明）' and scope_layer=='面漆' and category not in ('膜厚不足','膜厚過高') else (lay,inf) for lay,inf in targets]
+                            thickness_evidence=''
+                            if category=='膜厚不足' and (trial is not None or event.get('試塗次數')==1) and not stage.startswith('最終') and len(targets)==1:
+                                override,thickness_evidence=nominal_primer_shortage(seg,clause,m,row_nominals)
+                                if override is not None and (targets[0][1] or targets[0][0] in ('塗層未確認','正面（層別未明）')):
+                                    targets=[(override,override=='底漆')]
+                                else:
+                                    thickness_evidence=''
                             causal=list(re.finditer(r'導致|造成|引起|致使',clause)); role='異常現象'; related=[]
                             for cm in causal:
                                 if m.end()<=cm.start():
@@ -1024,7 +1089,7 @@ def extract_faults(events, links, detail=None):
                                 if t==1 and status==UNKNOWN: status=event.get('首次試塗結果',UNKNOWN)
                                 if t is None and stage.startswith('最終'): status=event.get('最終試塗結果',UNKNOWN)
                                 code,batch=materials.get(lay,('',''))
-                                items.append({'事件編號':eid,'試塗序次':t if t else np.nan,'試塗階段':stg,'試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定' if inf else '未確認' if '未明' in lay or lay=='塗層未確認' else '明示／製程','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':role,'關聯異常':' / '.join(dict.fromkeys(related)),'同段處置紀錄':' / '.join(action),'匹配詞':m.group(),'原始列號':str(r['原始列號']),'判定依據':clause})
+                                items.append({'事件編號':eid,'試塗序次':t if t else np.nan,'試塗階段':stg,'試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定' if inf else '未確認' if '未明' in lay or lay=='塗層未確認' else '明示／製程','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':role,'關聯異常':' / '.join(dict.fromkeys(related)),'同段處置紀錄':' / '.join(action),'匹配詞':m.group(),'原始列號':str(r['原始列號']),'判定依據':clause+(' ｜ '+thickness_evidence if thickness_evidence else '')})
         merged={}
         def merge_evidence(a,b):
             for col in ['原始列號','判定依據','匹配詞','關聯異常','同段處置紀錄','異常角色']:
@@ -1293,6 +1358,9 @@ def trial_quality_analysis(g,ledger,faults,phases):
     others=loc[~loc['異常塗層'].isin(('面漆','底漆','背底漆'))]
     group={k:names(v,True) for k,v in others.groupby(TRIAL_KEY)}
     base['其他／層別未明異常']=[group.get(k,'未記錄') for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
+    infer=loc[loc['層別判定'].eq('合理推定')] if '層別判定' in loc else loc.iloc[:0]
+    infomap={key:names(h,True) for key,h in infer.groupby(TRIAL_KEY)}
+    base['層別合理推定']=[infomap.get(k,'') for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
     pending_ids=set(pending['事件編號'])
     base['異常序次待核']=np.where(base['事件編號'].isin(pending_ids),'同事件有未定位異常（不分配至本次）','')
     observed=set(loc[TRIAL_KEY].itertuples(index=False,name=None))
@@ -1346,6 +1414,7 @@ TASK1_METHODS=pd.DataFrame([
  ('逐次分析',TRIAL_NOTE),
  ('PVF篩選','僅43CP，依PVF關鍵字、PNB代碼、批號與關聯紀錄辨識；TSBGPC8NQ排除。'),
  ('異常歸屬','按原始備註逐次擷取；面漆、正面底漆、背面底漆及其他層別分開；未定位保留原文。'),
+ ('底漆膜厚不足推定','明示膜厚不足且本次底漆實測比正面雙層名目規格的底漆值低至少20%，才合理推定底漆膜厚不足；20%是暫定辨識門檻，非品質規格下限。未記錄膜厚不足不從數值新增異常；明示層別優先，資料不足不分配。'),
  ('改善幅度','(前期紀錄率－末期紀錄率)÷前期紀錄率×100%；前期為零或無分母不計。'),
  ('異常率限制','所有塗層使用同期間同訂單類型已知總試塗次數為分母；非塗層實際不良率，紀錄完整度及色號組成可能影響。')
 ],columns=['項目','說明'])
@@ -1673,7 +1742,7 @@ def main():
         if result_filter!='全部結果': show=show[show['試塗結果'].eq(result_filter)]
         if query: show=show[show['訂單號碼'].fillna('').str.contains(query,regex=False,case=False)|show['事件編號'].str.contains(query,regex=False,case=False)]
         st.caption(f'試塗明細：{len(show)} 次；每列為一次試塗。未記錄不代表確認無異常。')
-        cols=['改善階段',DATE,'訂單號碼','事件編號','試塗序次','試塗結果','面漆代碼','本次面漆批號','底漆代碼','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','異常序次待核']
+        cols=['改善階段',DATE,'訂單號碼','事件編號','試塗序次','試塗結果','面漆代碼','本次面漆批號','底漆代碼','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','層別合理推定','異常序次待核']
         st.dataframe(show[cols],hide_index=True,use_container_width=True,height=540)
         with st.expander('逐次異常原文／結果判定依據'):
             st.dataframe(show[TRIAL_KEY+['試塗結果','結果依據','原始列號','試塗證據']],hide_index=True,use_container_width=True)
@@ -1698,6 +1767,7 @@ def main():
             for name,fig in task1_layer_charts(raw,phases,label).items():
                 st.plotly_chart(fig,use_container_width=True,key=name,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','filename':name,'scale':2}})
         st.caption(TRIAL_NOTE)
+        st.caption('底漆膜厚不足：明示異常層別優先；未明示時，依同次實測及雙層名目規格判定。低於名目至少20%為暫定合理推定門檻，非品質規格。')
         with st.expander('本塗層各次異常來源'):
             st.dataframe(ft[ft['異常塗層'].isin(TRIAL_LAYERS[label])],hide_index=True,use_container_width=True)
     else:
