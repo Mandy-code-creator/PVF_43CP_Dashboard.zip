@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–3 V19.0'
+APP_VERSION='Task1–3 V20.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2444,32 +2444,40 @@ def monthly_combined_data(counts,downtime,phases):
     return out.sort_values(['範圍','月份','_rank'],kind='stable').drop(columns='_rank').reset_index(drop=True)
 
 def monthly_combined_fig(go,combined,phases,scope,order_type,metric=DOWNTIME_TOTAL,show_time_avg=False):
+    """Paired columns with explicit offsets; independent axes, fixed metric
+    colors and phase background bands. Missing values leave an empty slot."""
     data=combined[combined['範圍'].eq(scope)&combined['改善階段'].isin(phases)].copy()
     if data.empty or not (data['試塗次數'].notna().any() or data[metric].notna().any()): return None
     data['_rank']=data['改善階段'].map({p:i for i,p in enumerate(phases)})
     data=data.sort_values(['月份','_rank'],kind='stable').reset_index(drop=True)
-    data['x']=np.arange(len(data))
-    colors=['#64748b','#d79b3e'] if len(phases)==2 else ['#64748b','#3087a8','#d79b3e']
-    line_color='#215b73'
+    data['x']=np.arange(len(data),dtype=float)
+    count_color='#397fbe'; time_color='#d89537'
+    phase_fills=['rgba(100,116,139,0.075)','rgba(216,149,55,0.075)'] if len(phases)==2 else [
+        'rgba(100,116,139,0.075)','rgba(48,135,168,0.075)','rgba(216,149,55,0.075)']
+    phase_text=['#64748b','#a8732b'] if len(phases)==2 else ['#64748b','#3087a8','#a8732b']
     per_trial=metric==DOWNTIME_PER_TRIAL
     unit='min/次' if per_trial else 'min'
     time_name='平均停機（估算）' if per_trial else ('總停機時間' if scope==MONTHLY_SCOPE_ALL else '關聯總停機時間')
     count_name='試塗次數' if scope==MONTHLY_SCOPE_ALL else '相關試塗次數'
-    count_max=max(2.,float(data['試塗次數'].max())*1.28) if data['試塗次數'].notna().any() else 2.
-    time_max=max(2.,float(data[metric].max())*1.28) if data[metric].notna().any() else 2.
+    count_max=max(2.,float(data['試塗次數'].max())*1.36) if data['試塗次數'].notna().any() else 2.
+    time_max=max(2.,float(data[metric].max())*1.36) if data[metric].notna().any() else 2.
     fig=go.Figure()
-    for phase,color in zip(phases,colors):
+    # Numeric, explicitly shifted x coordinates are reliable with independent
+    # overlaid y axes, unlike automatic cross-axis bar grouping.
+    shift=.20; width=.34
+    for phase,fill,color in zip(phases,phase_fills,phase_text):
         h=data[data['改善階段'].eq(phase)]
+        if h.empty: continue
+        left=float(h['x'].min())-.50; right=float(h['x'].max())+.50
+        fig.add_shape(type='rect',xref='x',yref='paper',x0=left,x1=right,y0=0,y1=1,
+                      fillcolor=fill,line=dict(width=0),layer='below')
+        fig.add_annotation(x=(left+right)/2,y=.995,xref='x',yref='paper',text=phase,
+                           showarrow=False,yanchor='top',font=dict(color=color,size=11))
         known=h[h['試塗次數'].notna()]
         if not known.empty:
-            values=known['試塗次數'].astype(int)
-            fig.add_bar(x=known['x'],y=values,yaxis='y',name=phase+'｜'+count_name,marker_color=color,width=.64,
-                        text=values.astype(str),textposition='outside',textfont=dict(size=11),cliponaxis=False,
-                        customdata=known[['月份','改善階段']].to_numpy(),
-                        hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>'+count_name+'：%{y:.0f} 次<extra></extra>')
-            avg=float(values.mean())
-            fig.add_shape(type='line',xref='x',yref='y',x0=float(h['x'].min())-.42,x1=float(h['x'].max())+.42,
-                          y0=avg,y1=avg,line=dict(color=color,dash='dash',width=1.2),layer='below')
+            avg=float(known['試塗次數'].mean())
+            fig.add_shape(type='line',xref='x',yref='y',x0=left+.06,x1=right-.06,
+                          y0=avg,y1=avg,line=dict(color=count_color,dash='dash',width=1.2),layer='below')
         valid=h[h[metric].notna()]
         if show_time_avg and not valid.empty:
             if per_trial:
@@ -2477,44 +2485,47 @@ def monthly_combined_fig(go,combined,phases,scope,order_type,metric=DOWNTIME_TOT
                 avg=float(valid['可配對停機分鐘'].sum())/denom if denom else np.nan
             else: avg=float(valid[metric].mean())
             if pd.notna(avg):
-                fig.add_shape(type='line',xref='x',yref='y2',x0=float(h['x'].min())-.42,x1=float(h['x'].max())+.42,
-                              y0=avg,y1=avg,line=dict(color=line_color,dash='dot',width=1.2),layer='below')
-    # Single time series with deliberate gaps at missing observations.
-    if data[metric].notna().any():
-        fig.add_scatter(x=data['x'],y=data[metric],yaxis='y2',name=time_name,mode='lines+markers',
-                        line=dict(color=line_color,width=2.5),marker=dict(size=7,color=line_color),connectgaps=False,
-                        customdata=data[['月份','改善階段','停機有效案件數','停機缺漏案件數','可配對實際試塗次數']].to_numpy(),
-                        hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>'+time_name+'：%{y:.2f} '+unit+
-                        '<br>已知停機紀錄：%{customdata[2]}<br>缺漏停機紀錄：%{customdata[3]}<br>可配對試塗：%{customdata[4]}次<extra></extra>')
-        # Offset minutes labels according to the relative bar height, and
-        # alternate their vertical placement on dense timelines.
-        valid=data[data[metric].notna()]
-        stride=max(1,int(np.ceil(len(valid)/24)))
-        positions=set(range(0,len(valid),stride))|{len(valid)-1}
-        for i,(_,r) in enumerate(valid.iterrows()):
-            if i not in positions: continue
-            y=float(r[metric]); v=y/time_max
-            c=r['試塗次數']
-            count_ratio=float(c)/count_max if pd.notna(c) else -1.
-            close=abs(v-count_ratio)<.12
-            if v<.08: shift=29 if close else 14
-            elif close: shift=-15
-            elif len(data)>15 and i%2==1: shift=-15
-            else: shift=14
-            fig.add_annotation(x=int(r['x']),y=y,xref='x',yref='y2',text=f'{y:.2f}',showarrow=False,
-                               yshift=shift,font=dict(color=line_color,size=10 if len(data)>18 else 11),
-                               bgcolor='rgba(255,255,255,0.88)',borderpad=1)
+                fig.add_shape(type='line',xref='x',yref='y2',x0=left+.06,x1=right-.06,
+                              y0=avg,y1=avg,line=dict(color=time_color,dash='dot',width=1.2),layer='below')
+    known=data[data['試塗次數'].notna()]
+    if not known.empty:
+        values=known['試塗次數'].astype(int)
+        fig.add_bar(x=known['x']-shift,y=values,yaxis='y',name=count_name,
+                    marker_color=count_color,width=width,text=values.astype(str),
+                    textposition='outside',textfont=dict(size=11,color=count_color),cliponaxis=False,
+                    customdata=known[['月份','改善階段']].to_numpy(),
+                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>'+count_name+'：%{y:.0f} 次<extra></extra>')
+    valid=data[data[metric].notna()]
+    if not valid.empty:
+        fig.add_bar(x=valid['x']+shift,y=valid[metric],yaxis='y2',name=time_name,
+                    marker_color=time_color,width=width,
+                    customdata=valid[['月份','改善階段','停機有效案件數','停機缺漏案件數','可配對實際試塗次數']].to_numpy(),
+                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>'+time_name+'：%{y:.2f} '+unit+
+                    '<br>已知停機紀錄：%{customdata[2]}<br>缺漏停機紀錄：%{customdata[3]}<br>可配對試塗：%{customdata[4]}次<extra></extra>')
+        # Explicit labels prevent adjacent columns with similar normalized
+        # heights from having labels at exactly the same position.
+        for _,r in valid.iterrows():
+            y=float(r[metric]); ratio=y/time_max
+            c=r['試塗次數']; count_ratio=float(c)/count_max if pd.notna(c) else -1.
+            dense=len(data)>18
+            close=abs(ratio-count_ratio)<.10
+            yshift=26 if close else 12
+            if dense: yshift+=5
+            fig.add_annotation(x=float(r['x'])+shift,y=y,xref='x',yref='y2',text=f'{y:.2f}',showarrow=False,
+                               yshift=yshift,textangle=-40 if dense else 0,font=dict(color='#a56d22',size=10 if dense else 11))
     labels=[v[2:].replace('-','/') for v in data['月份']]
     for i,row in data.iterrows():
         if data['月份'].eq(row['月份']).sum()>1: labels[i]+='｜'+row['改善階段']
     fig.update_layout(title=dict(text=f'{order_type}｜{scope}｜月別試塗次數與停機時間',x=.5,xanchor='center',y=.98,yanchor='top',font=dict(size=18)),
-                      template='plotly_white',height=520,barmode='overlay',
-                      margin=dict(t=104,b=105,l=62,r=72),
+                      template='plotly_white',height=550 if len(data)>18 else 510,barmode='overlay',
+                      margin=dict(t=100,b=105,l=65,r=75),
                       font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),
-                      legend=dict(orientation='h',x=.5,xanchor='center',y=1.015,yanchor='bottom',font=dict(size=11)),
-                      yaxis=dict(title='試塗次數（次）',range=[0,count_max],dtick=max(1,int(np.ceil(count_max/10))),showgrid=True,gridcolor='#ebedf0',automargin=True),
-                      yaxis2=dict(title=dict(text=time_name+'（'+unit+'）',font=dict(color=line_color)),overlaying='y',side='right',range=[0,time_max],
-                                  showgrid=False,zeroline=False,automargin=True,tickfont=dict(color=line_color)))
+                      legend=dict(orientation='h',x=.5,xanchor='center',y=1.015,yanchor='bottom',font=dict(size=12)),
+                      yaxis=dict(title=dict(text='試塗次數（次）',font=dict(color=count_color)),range=[0,count_max],
+                                 dtick=max(1,int(np.ceil(count_max/10))),showgrid=True,gridcolor='#e8ebef',automargin=True,
+                                 tickfont=dict(color=count_color)),
+                      yaxis2=dict(title=dict(text=time_name+'（'+unit+'）',font=dict(color=time_color)),overlaying='y',side='right',range=[0,time_max],
+                                  showgrid=False,zeroline=False,automargin=True,tickfont=dict(color=time_color)))
     fig.update_xaxes(tickmode='array',tickvals=data['x'].tolist(),ticktext=labels,tickangle=-45,
                      range=[-.6,len(data)-.4],title='紀錄月份（非等時間距；缺漏不補0）',automargin=True)
     return fig
@@ -2780,7 +2791,7 @@ def task2_view(st,go,g,tq,phases,eff):
             num=int(a['實際試塗次數合計 (N)'])
             st.caption(phase+'｜月均試塗 '+shown(a['每月平均試塗次數'],'次')+f'（N={num}次）｜'+
                        ('每次加權平均停機 ' if per_trial else '月均停機 ')+shown(tv,'min/次' if per_trial else 'min'))
-        st.caption('柱狀＝實際試塗次數（左軸）；折線＝停機時間（右軸）。各階段試塗月均為虛線，選用停機平均線為點線。未確認次數或缺漏停機不補0。')
+        st.caption('藍柱＝試塗次數（左軸）；橙柱＝停機時間（右軸）。背景區分改善階段。試塗月均為藍色虛線，選用停機平均線為橙色點線。未確認次數或缺漏停機不補0。')
         st.caption(MONTHLY_DOWNTIME_NOTE)
         with st.expander('月別試塗次數與停機明細'):
             st.dataframe(combined[combined['範圍'].eq(scope)].drop(columns='範圍').round(2),hide_index=True,use_container_width=True)
