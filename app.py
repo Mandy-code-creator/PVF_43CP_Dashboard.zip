@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1 V9.0'
+APP_VERSION='Task1 V10.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -1314,6 +1314,59 @@ def apply_defect_continuity(items,event,materials,contexts):
         items.append(new)
     return items
 
+OK_ADJUST_RULE='OK調整後投產業務規則（使用者確認）'
+FILM_UP=r'添加|增加|加厚|加大|提高|提升|調高|調大|增厚|加'
+FILM_DOWN=r'減少|降低|調低|調降|減薄|調小|減'
+FRONT_COAT=r'正面底漆|正底漆|面底漆|面底|正底|底漆|正面漆|面漆'
+DIRECT_RELEASE_RE=re.compile(r'直接\s*(?:正常|正式)?(?:生產|投產)|(?:調整|修正|改善|微調|增加|降低)後\s*(?:即可|可|正常|直接|正式)?(?:生產|投產)|(?:即可|可直接)(?:生產|投產)',re.I)
+
+def ok_release_thickness_items(segment,scope_nominals,front,rear):
+    """A documented directional film correction + same-trial readings + direct
+    production, even for an overall OK, constitutes an operational issue.
+    Directional instructions are stronger evidence than the earlier generic
+    20% heuristic. Keep the OK status and audit the instruction/measurements.
+    """
+    t=norm(segment)
+    if not front or rear or len(scope_nominals)!=1: return []
+    release=DIRECT_RELEASE_RE.search(t)
+    if not release or re.search(r'再試|重試|暫緩投產|暫不投產|不投產|不生產|不直接生產|不直接投產|不宜直接生產|暫緩生產|暫不生產|退料',t): return []
+    top,primer=next(iter(scope_nominals))
+    paired=front_paired_measurements(t)
+    # Explicit front-primer readings may suffice for a named primer correction.
+    readings={'面漆':[a for a,b in paired],'底漆':[b for a,b in paired] or sorted(front_primer_values(t))}
+    # Require the same sentence/line as production approval. Avoid generic
+    # solvent/viscosity additions and hypothetical/future trials.
+    out=[]
+    for direction,verbs in [('up',FILM_UP),('down',FILM_DOWN)]:
+        # e.g. 添加底漆膜厚, 增加面底漆膜厚, 底漆膜厚調高, 底漆加厚
+        p1=r'(?P<verb>'+verbs+r')\s*(?P<coat>'+FRONT_COAT+r')\s*(?:之|的)?\s*膜厚'
+        p2=r'(?P<coat>'+FRONT_COAT+r')\s*(?:之|的)?\s*膜厚\s*(?P<verb>'+verbs+r')'
+        p3=r'(?P<coat>'+FRONT_COAT+r')\s*(?P<verb>加厚|增厚|減薄)'
+        for pat in (p1,p2,p3):
+            for m in re.finditer(pat,t,re.I):
+                verb=m.group('verb')
+                if pat==p3 and ((direction=='up' and verb=='減薄') or (direction=='down' and verb in ('加厚','增厚'))): continue
+                # Do not accidentally match a substring of 背底漆 or an explicit historical/conditional action.
+                if re.search(r'背(?:面)?\s*$',t[max(0,m.start()-5):m.start()]): continue
+                prefix=t[max(0,m.start()-25):m.start()]
+                if re.search(r'若|假如|預計|預定|建議|待確認|不需|無需|無須|不必|未指示|(?:不|未|勿)\s*$',prefix): continue
+                if m.end()>release.start() or release.start()-m.end()>75: continue
+                between=t[m.end():release.start()]
+                if re.search(r'[\n。；]|再試|重試|另行|下次|後續訂單',between): continue
+                lay=layer_name(m.group('coat'))
+                if lay not in readings: continue
+                nom=top if lay=='面漆' else primer
+                vals=readings[lay]
+                if not vals: continue
+                # Explicit increase/decrease and actual values must point the same way.
+                if direction=='up' and not all(v<nom-1e-9 for v in vals): continue
+                if direction=='down' and not all(v>nom+1e-9 for v in vals): continue
+                defect='膜厚不足' if direction=='up' else '膜厚過高'
+                ev='；'.join(f'{v:.2f}um（與名目差{(v-nom)/nom*100:+.2f}%）' for v in vals)
+                proof=f'{OK_ADJUST_RULE}；原文指示{m.group()}，{release.group()}；{lay}名目{nom:.2f}um、本次實測{ev}；整次OK不變，依明確調整方向與實測記錄歸類，非規格判定。'
+                out.append((lay,defect,m.group(),proof))
+    return list({(lay,defect):(lay,defect,raw,proof) for lay,defect,raw,proof in out}.values())
+
 def extract_faults(events, links, detail=None):
     """One event × observed attempt × layer × specific defect; unresolved ordinal is not a counted attempt."""
     rows=[]; assessments=[]
@@ -1445,10 +1498,19 @@ def extract_faults(events, links, detail=None):
                                     source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
                                     if len(source_batches)==1: batch=next(iter(source_batches))
                                 items.append({'事件編號':eid,'試塗序次':t if t else np.nan,'試塗階段':stg,'試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定' if inf else '未確認' if '未明' in lay or lay=='塗層未確認' else '明示／製程','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':role,'關聯異常':' / '.join(dict.fromkeys(related)),'同段處置紀錄':' / '.join(action),'調整對象':' / '.join(adjustment_targets),'匹配詞':m.group(),'原始列號':str(r['原始列號']),'判定依據':clause+(' ｜ '+thickness_evidence if thickness_evidence else '')+(' ｜ '+surface_evidence if surface_evidence else '')})
-                    # Do not infer a thickness fault on a normal OK trial or an unlocated summary.
+                    # An OK trial may have an explicitly directed quality correction.
+                    # Measurements alone never generate a fault; directional correction and production approval are required.
                     t=trial if trial is not None else (1 if event.get('試塗次數')==1 and not stage.startswith('最終') else None)
                     status=observations.get((eid,t),UNKNOWN)
                     if t==1 and status==UNKNOWN: status=event.get('首次試塗結果',UNKNOWN)
+                    if t is not None and status=='OK' and not re.search(r'結果衝突|結果矛盾|次數與結果矛盾',norm(event.get('確認事項',''))):
+                        for lay,category,raw,evidence in ok_release_thickness_items(seg,row_nominals,front,rear):
+                            if any(x['試塗序次']==t and x['異常塗層']==lay and x['異常內容'].startswith('膜厚') for x in items): continue
+                            code,batch=materials.get(lay,('',''))
+                            if lay=='面漆':
+                                source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
+                                if len(source_batches)==1: batch=next(iter(source_batches))
+                            items.append({'事件編號':eid,'試塗序次':t,'試塗階段':'第'+str(t)+'次','試塗結果':'OK','案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':OK_ADJUST_RULE,'塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':'OK調整改善項目（不計NG）','關聯異常':'','同段處置紀錄':' / '.join(action) or raw+'後直接生產','調整對象':lay,'匹配詞':raw,'原始列號':str(r['原始列號']),'判定依據':evidence})
                     if t is not None and status=='NG':
                         for lay,category,related,evidence in mek_thickness_inference(seg,row_nominals,front,rear):
                             if any(x['試塗序次']==t and x['異常塗層']==lay and x['異常內容'].startswith('膜厚') for x in items): continue
@@ -1690,7 +1752,7 @@ def browser_review_component(namespace,command):
     return component(namespace=namespace,command=command,key='pvf_browser_'+namespace,default=None)
 
 
-TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常（含合理推定與使用者確認之連續試塗業務分類）的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
+TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常（含合理推定、連續試塗及OK調整後投產業務分類）的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
 
 
 TRIAL_LAYERS={'面漆 Topcoat':('面漆',),'底漆 Primer coat':('底漆','背底漆'),'正面底漆 Front primer':('底漆',),'背面底漆 Back primer':('背底漆',)}
@@ -1839,7 +1901,7 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
     for phase in phases:
         b=base[base['改善階段'].eq(phase)]; h=loc[loc['改善階段'].eq(phase)]; e=ev[ev['改善階段'].eq(phase)]
         n=len(b); ok=int(b['試塗結果'].eq('OK').sum()); ng=int(b['試塗結果'].eq('NG').sum()); special=int(b['試塗結果'].isin(['特採','特採待確認']).sum())
-        summary.append({'改善階段':phase,'已知總試塗次數':n,'OK次數':ok,'OK無異常紀錄次數':int(b['異常紀錄狀態'].eq('OK（無異常紀錄）').sum()),'OK量測推定次數':int((b['試塗結果'].eq('OK')&b['結果依據'].eq(MEASURED_OK_BASIS)).sum()),'OK採用條件次數':int((b['試塗結果'].eq('OK')&b['結果依據'].eq(SELECTED_OK_BASIS)).sum()),'NG次數':ng,'特採／待確認次數':special,'結果未確認次數':n-ok-ng-special,'有定位異常試塗次數':count_keys(h),'無定位異常紀錄次數':n-count_keys(h),'試塗次數未確認案件':int(e['試塗次數'].isna().sum()),'未定位異常紀錄數':int(pending['改善階段'].eq(phase).sum())})
+        summary.append({'改善階段':phase,'已知總試塗次數':n,'OK次數':ok,'OK無異常紀錄次數':int(b['異常紀錄狀態'].eq('OK（無異常紀錄）').sum()),'OK有異常紀錄次數':int(b['異常紀錄狀態'].eq('OK（有異常紀錄）').sum()),'OK量測推定次數':int((b['試塗結果'].eq('OK')&b['結果依據'].eq(MEASURED_OK_BASIS)).sum()),'OK採用條件次數':int((b['試塗結果'].eq('OK')&b['結果依據'].eq(SELECTED_OK_BASIS)).sum()),'NG次數':ng,'特採／待確認次數':special,'結果未確認次數':n-ok-ng-special,'有定位異常試塗次數':count_keys(h),'無定位異常紀錄次數':n-count_keys(h),'試塗次數未確認案件':int(e['試塗次數'].isna().sum()),'未定位異常紀錄數':int(pending['改善階段'].eq(phase).sum())})
         for label,layers in TRIAL_LAYERS.items():
             all_layer=loc[loc['異常塗層'].isin(layers)]
             q=h[h['異常塗層'].isin(layers)]
@@ -1893,10 +1955,11 @@ TASK1_METHODS=pd.DataFrame([
  ('PVF篩選','僅43CP，依PVF關鍵字、PNB代碼、批號與關聯紀錄辨識；TSBGPC8NQ排除。'),
  ('異常歸屬','按原始備註逐次擷取；面漆、正面底漆、背面底漆及其他層別分開；未定位保留原文。'),
  ('正面膜厚異常分層','同次明示正面或未指明層別的膜厚不足／過高，且有雙層名目及同一量測列總膜厚、底漆實測，先計算面漆＝總膜厚－底漆；各層於所有同次配對值偏離名目至少20%且方向符合記錄，分別列為推定異常。可同時歸屬兩層；不能獨立證明超規，明示層別優先，不由正常量測新增NG，不跨試次取值。'),
- ('底漆膜厚不足推定','明示膜厚不足且本次底漆實測比正面雙層名目規格的底漆值低至少20%，才合理推定底漆膜厚不足；20%是暫定辨識門檻，非品質規格下限。未記錄膜厚不足不從數值新增異常；明示層別優先，資料不足不分配。'),
+ ('底漆膜厚不足推定','明示膜厚不足且本次底漆實測比正面雙層名目規格的底漆值低至少20%，才合理推定底漆膜厚不足；20%是暫定辨識門檻，非品質規格下限。未記錄膜厚不足或明確調整方向時，不從數值新增異常；明示層別優先，資料不足不分配。'),
  ('表面異常與調整對象','明示層別優先；有面漆試塗證據且無背面歧義時，未明示層別的表面／色差／光澤異常合理推定為面漆；符合連續試塗底漆業務規則者優先歸底漆。調整對象及內容獨立列示，不視為根因；前後層別不明另列。'),
  ('連續試塗底漆表面異常','使用者確認規則：同訂單、同面漆與明示同批號、連續兩次NG且兩次面漆MEK OK；前次底漆加溶劑後再試、後次未指定層別之表面樣態不佳，無明示其他層別或其他矛盾異常時，兩次均列底漆表面樣態不佳，不另加面漆表面異常。前次回溯分類並非原文直接記載，證據與業務規則保留於已定位異常來源，納入逐次紀錄率。'),
  ('連續試塗異常延續','全資料適用：同訂單、同面漆、明示同批號且連續兩次NG，前次僅有單一已定位異常並指示再試；後次未記錄新異常，且明示同樣問題未改善，或具有針對相同品質項目的目視／保留板比對與生產條件確認，則延續前次異常之塗層及項目。已明示OK、新異常、不同批號、不同PASS、未定位異常與多重原因不沿用。依據另列且不宣稱獨立驗證。'),
+ ('OK調整後直接投產','整次試塗OK，原文指示增加／降低具名面漆或底漆膜厚並直接投產，且本次實測偏離名目方向支持調整時，依使用者確認業務規則登錄該層膜厚不足／過高；此明確方向不需額外20%門檻，僅為操作改善項目而非官方超規。保留OK，納入塗層異常紀錄率，不計NG，不將一般OK量測或無方向調整判為異常。'),
  ('逐次OK推定','案件最終OK及一般投產，本次有色差E、膜厚、光澤數值，無異常／NG／待核對且無未定位異常，才將未明示結果合理推定OK；採用條件OK另列；不以數值代替規格判定，已明示結果不覆蓋。'),
  ('異常紀錄狀態','明示或合理推定OK且無已定位／未定位異常，列OK（無異常紀錄）；NG無原因列NG（異常項目未確認），不分配塗層；未知／特採待確認及未定位異常分開；已記錄異常優先保留。量測數值不自行判定超規。此狀態僅供稽核，不列入異常次數。'),
  ('MEK逐次判定','MEK試驗結果獨立於整次OK/NG；面漆MEK見底漆屬被測面漆異常，MEK300下OK僅代表MEK達成，不將整次NG改為OK。未明示背面或底漆試驗且具面漆範圍才推定；不跨次沿用MEK測試結果。'),
@@ -2219,10 +2282,10 @@ def main():
     columns=st.columns(len(phases))
     for c,(_,r) in zip(columns,summary.iterrows()):
         c.metric(r['改善階段']+'｜已知試塗次數',f"{int(r['已知總試塗次數'])} 次")
-    st.dataframe(summary[['改善階段','已知總試塗次數','OK次數','NG次數','特採／待確認次數','結果未確認次數']],hide_index=True,use_container_width=True)
+    st.dataframe(summary[['改善階段','已知總試塗次數','OK次數','OK有異常紀錄次數','NG次數','特採／待確認次數','結果未確認次數']],hide_index=True,use_container_width=True)
     with st.expander('次數及資料完整性稽核'):
         st.dataframe(summary,hide_index=True,use_container_width=True)
-        st.caption(f'未選期間：{len(outside)} 件（不納入比較）；OK無異常紀錄、量測推定與採用條件次數皆為OK總數的子項（可重疊，不可相加）。')
+        st.caption(f'未選期間：{len(outside)} 件（不納入比較）；OK有／無異常紀錄、量測推定與採用條件次數皆為OK總數的子項（不可加至總次數）；OK有異常紀錄納入塗層異常，但不計NG。')
     st.divider()
     view=st.radio('分析內容',['逐次試塗明細','面漆 Topcoat','底漆 Primer coat','待確認與來源證據'],horizontal=True,label_visibility='collapsed',key='task1_view')
     base=tq['逐次異常明細']; ft=tq['已定位異常來源']
