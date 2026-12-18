@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1 V7.0'
+APP_VERSION='Task1 V8.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -843,7 +843,7 @@ SURFACE_DEFECTS={
 }
 
 
-SURFACE_UNKNOWN='表面樣態不佳（缺陷未註明）'
+SURFACE_UNKNOWN='表面樣態不佳'
 
 
 FAULTS={
@@ -1149,6 +1149,103 @@ def extract_trial_adjustments(events,links):
     return pd.DataFrame(rows,columns=['事件編號','試塗序次','調整對象','調整內容','原始列號']).drop_duplicates()
 
 
+PRIMER_SURFACE_CHAIN_RULE='連續試塗業務規則（使用者確認）'
+PRIMER_SOLVENT_RE=re.compile(r'(?<!背)(?:正面底漆|正底漆|面底漆|底漆)\s*(?:添加|加入|補加|追加|加)\s*(?:稀釋劑|溶劑)',re.I)
+SURFACE_CATEGORIES=set(SURFACE_DEFECTS)|{SURFACE_UNKNOWN}
+
+def apply_primer_surface_chain(items,event,src,detail,materials):
+    """User-approved operational classification, not a confirmed root-cause test.
+    Match two consecutive actual NG attempts in the same order/PASS and explicit
+    topcoat batch, both with front MEK OK. Prior primer solvent/retry + next
+    unqualified poor surface -> assign poor surface to primer in both attempts.
+    Store both notes as evidence and clearly mark the prior item as retrospective.
+    """
+    if detail is None or detail.empty or not norm(event.get('訂單號碼','')): return items
+    # Do not use mixed/unknown coat scopes or uncertain order/pass links.
+    if any(materials[l][0] for l in ('背面漆','背底漆')): return items
+    top=norm(event.get('面漆代碼',''))
+    if not top or ' / ' in top: return items
+    flags=norm(event.get('確認事項',''))
+    if re.search(r'衝突|矛盾|跨PASS|承接來源待確認',flags) or norm(event.get('PASS類別','')).startswith('跨PASS'): return items
+    obs=detail[detail['事件編號'].eq(event['事件編號'])]
+    contexts={}
+    for n,h in obs.groupby('試塗序次'):
+        if pd.isna(n) or len(h)!=1: continue
+        r=h.iloc[0]
+        if r['紀錄結果']!='NG': continue
+        evidence=norm(r.get('原始片段',''))
+        refs={int(x) for x in re.findall(r'Excel列(\d+)[:：]',evidence)}
+        if not refs: continue
+        source=src[src['原始列號'].isin(refs)]
+        if len(source)!=len(refs): continue
+        batches=set(); passes=set(); valid=True
+        for _,sr in source.iterrows():
+            text=norm(sr[REMARK])
+            bs={b for b,c in batch_pairs(text) if c==top}
+            if len(bs)!=1:
+                valid=False; break
+            batches.update(bs)
+            pn=pass_info(text)[0]
+            if pn: passes.add(pn)
+        if not valid or len(batches)!=1 or len(passes)>1 or MEK_REAR_RE.search(evidence): continue
+        fragments=[x for x in re.split(r'Excel列\d+[:：]',evidence)[1:] if x.strip()]
+        if not fragments: continue
+        text='\n'.join(fragments)
+        tests=mek_item_records(text,True,False)
+        if not tests or {x[1] for x in tests if x[0]=='面漆'}!={'OK'} or any(x[1]=='NG' for x in tests): continue
+        raw_n=pd.to_numeric(r.get('原始試塗序次',n),errors='coerce')
+        if pd.isna(raw_n): continue
+        contexts[int(n)]={'text':text,'refs':refs,'batch':next(iter(batches)),'pass':next(iter(passes),''),'raw_n':int(raw_n),'tests':'；'.join(x[2] for x in tests if x[0]=='面漆')}
+
+    for n,prev in sorted(contexts.items()):
+        nxt=contexts.get(n+1)
+        if not nxt or prev['raw_n']+1!=nxt['raw_n'] or prev['batch']!=nxt['batch']: continue
+        if prev['pass'] and nxt['pass'] and prev['pass']!=nxt['pass']: continue
+        # Require an actual solvent action and retry, rather than a hypothetical suggestion.
+        sol=PRIMER_SOLVENT_RE.search(prev['text'])
+        if not sol or not FOLLOWUP.search(prev['text'][sol.start():]): continue
+        if re.search(r'若|假如|預計|預定|建議|待確認後',prev['text'][max(0,sol.start()-12):sol.start()]): continue
+        actions=action_records(prev['text'],materials)
+        if any(lay in ('面漆','背面漆','背底漆') for lay,_ in actions): continue
+        prev_items=[x for x in items if x['試塗序次']==n]
+        next_items=[x for x in items if x['試塗序次']==n+1]
+        # Do not override a specifically identified different layer, specific surface
+        # defect, or evidence of another independent problem in the previous attempt.
+        def generic_surface(x):
+            return (x['異常內容']==SURFACE_UNKNOWN and x['異常塗層'] in ('面漆','正面（層別未明）','塗層未確認')
+                    and x['層別判定'] in ('合理推定','未確認'))
+        prev_generic=[x for x in prev_items if generic_surface(x)]
+        if any(x['異常塗層']!='底漆' and x not in prev_generic for x in prev_items): continue
+        if any(x['異常內容'] in SURFACE_DEFECTS for x in prev_items+next_items): continue
+        candidates=[x for x in next_items if x['異常內容']==SURFACE_UNKNOWN
+                    and x['異常塗層'] in ('面漆','正面（層別未明）','塗層未確認')
+                    and x['層別判定'] in ('合理推定','未確認')]
+        if not candidates: continue
+        if any(x['異常內容']==SURFACE_UNKNOWN and x not in candidates for x in next_items): continue
+        # An explicit named next-trial coating or code always beats sequence logic.
+        if any(x['異常內容']==SURFACE_UNKNOWN and x['層別判定']=='明示／製程' for x in next_items): continue
+        evidence=(f'{PRIMER_SURFACE_CHAIN_RULE}；同訂單{event["訂單號碼"]}／同面漆{top}／同批號{prev["batch"]}；'
+                  f'第{prev["raw_n"]}次NG（原始列{",".join(map(str,sorted(prev["refs"]))) }）：{prev["tests"]}，底漆加溶劑後再試；'
+                  f'第{nxt["raw_n"]}次NG（原始列{",".join(map(str,sorted(nxt["refs"]))) }）：{nxt["tests"]}，{SURFACE_UNKNOWN}；'
+                  '依使用者確認之跨次分析規則，兩次均歸入底漆表面樣態不佳；非獨立根因實驗。')
+        pc,pb=materials.get('底漆',('',''))
+        # Reassign only the generic next-trial surface item; leave other recorded faults intact.
+        for old in candidates:
+            old.update({'異常塗層':'底漆','層別判定':PRIMER_SURFACE_CHAIN_RULE,'塗料代碼':pc,'塗料批號':pb,
+                        '異常角色':'連續試塗分類（本次明示表面異常）',
+                        '判定依據':old['匹配詞']+' ｜ '+evidence})
+        for old in prev_generic:
+            old.update({'異常塗層':'底漆','層別判定':PRIMER_SURFACE_CHAIN_RULE,'塗料代碼':pc,'塗料批號':pb,
+                        '異常角色':'連續試塗分類（本次明示表面異常）','判定依據':old['匹配詞']+' ｜ '+evidence})
+        if not any(x['異常塗層']=='底漆' and x['異常內容']==SURFACE_UNKNOWN for x in prev_items):
+            copy=candidates[0].copy()
+            copy.update({'試塗序次':n,'試塗階段':'第'+str(n)+'次','試塗結果':'NG','異常角色':'連續試塗分類（本次未明示表面異常）',
+                         '原始列號':', '.join(map(str,sorted(prev['refs']))),'匹配詞':'底漆加溶劑再試／後續表面樣態不佳',
+                         '同段處置紀錄':' / '.join(a for _,a in actions),'調整對象':'底漆',
+                         '判定依據':evidence+' ｜ 前次未直接記錄表面樣態用詞，依跨次業務規則回溯歸類。'})
+            items.append(copy)
+    return items
+
 def extract_faults(events, links, detail=None):
     """One event × observed attempt × layer × specific defect; unresolved ordinal is not a counted attempt."""
     rows=[]; assessments=[]
@@ -1292,6 +1389,7 @@ def extract_faults(events, links, detail=None):
                                 source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
                                 if len(source_batches)==1: batch=next(iter(source_batches))
                             items.append({'事件編號':eid,'試塗序次':t,'試塗階段':'第'+str(t)+'次','試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':THICKNESS_INFERENCE_ROLE,'關聯異常':related,'同段處置紀錄':' / '.join(action),'調整對象':' / '.join(adjustment_targets),'匹配詞':'同次MEK／膜厚實測／調整紀錄','原始列號':str(r['原始列號']),'判定依據':evidence})
+        items=apply_primer_surface_chain(items,event,src,detail,materials)
         merged={}
         def merge_evidence(a,b):
             if b['層別判定']=='明示／製程' and a['層別判定']!='明示／製程':
@@ -1522,7 +1620,7 @@ def browser_review_component(namespace,command):
     return component(namespace=namespace,command=command,key='pvf_browser_'+namespace,default=None)
 
 
-TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常（含個別標記之合理推定）的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
+TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常（含合理推定與使用者確認之連續試塗業務分類）的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
 
 
 TRIAL_LAYERS={'面漆 Topcoat':('面漆',),'底漆 Primer coat':('底漆','背底漆'),'正面底漆 Front primer':('底漆',),'背面底漆 Back primer':('背底漆',)}
@@ -1705,7 +1803,8 @@ TASK1_METHODS=pd.DataFrame([
  ('異常歸屬','按原始備註逐次擷取；面漆、正面底漆、背面底漆及其他層別分開；未定位保留原文。'),
  ('正面膜厚異常分層','同次明示正面或未指明層別的膜厚不足／過高，且有雙層名目及同一量測列總膜厚、底漆實測，先計算面漆＝總膜厚－底漆；各層於所有同次配對值偏離名目至少20%且方向符合記錄，分別列為推定異常。可同時歸屬兩層；不能獨立證明超規，明示層別優先，不由正常量測新增NG，不跨試次取值。'),
  ('底漆膜厚不足推定','明示膜厚不足且本次底漆實測比正面雙層名目規格的底漆值低至少20%，才合理推定底漆膜厚不足；20%是暫定辨識門檻，非品質規格下限。未記錄膜厚不足不從數值新增異常；明示層別優先，資料不足不分配。'),
- ('表面異常與調整對象','明示層別優先；有面漆試塗證據且無背面歧義時，未明示層別的表面／色差／光澤異常合理推定為面漆。調整對象及內容獨立列示，不視為根因；前後層別不明另列。'),
+ ('表面異常與調整對象','明示層別優先；有面漆試塗證據且無背面歧義時，未明示層別的表面／色差／光澤異常合理推定為面漆；符合連續試塗底漆業務規則者優先歸底漆。調整對象及內容獨立列示，不視為根因；前後層別不明另列。'),
+ ('連續試塗底漆表面異常','使用者確認規則：同訂單、同面漆與明示同批號、連續兩次NG且兩次面漆MEK OK；前次底漆加溶劑後再試、後次未指定層別之表面樣態不佳，無明示其他層別或其他矛盾異常時，兩次均列底漆表面樣態不佳，不另加面漆表面異常。前次回溯分類並非原文直接記載，證據與業務規則保留於已定位異常來源，納入逐次紀錄率。'),
  ('逐次OK推定','案件最終OK及一般投產，本次有色差E、膜厚、光澤數值，無異常／NG／待核對且無未定位異常，才將未明示結果合理推定OK；採用條件OK另列；不以數值代替規格判定，已明示結果不覆蓋。'),
  ('異常紀錄狀態','明示或合理推定OK且無已定位／未定位異常，列OK（無異常紀錄）；NG無原因列NG（異常項目未確認），不分配塗層；未知／特採待確認及未定位異常分開；已記錄異常優先保留。量測數值不自行判定超規。此狀態僅供稽核，不列入異常次數。'),
  ('MEK逐次判定','MEK試驗結果獨立於整次OK/NG；面漆MEK見底漆屬被測面漆異常，MEK300下OK僅代表MEK達成，不將整次NG改為OK。未明示背面或底漆試驗且具面漆範圍才推定；不跨次沿用。'),
