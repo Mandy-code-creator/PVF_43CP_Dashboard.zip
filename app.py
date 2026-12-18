@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–3 V16.0'
+APP_VERSION='Task1–3 V17.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2494,24 +2494,56 @@ def pareto_tables(tq,phases):
 
 def coating_pareto_fig(go,table,label,phase,mode):
     if table.empty: return None
-    names=table['異常項目'].tolist(); pct=table['占比 (%)'].tolist(); cumulative=table['累積占比 (%)'].tolist(); n=table['次數'].tolist()
-    # Sparse line labels when many categories; retain all points in hover.
+    names=table['異常項目'].astype(str).tolist()
+    pct=table['占比 (%)'].tolist()
+    cumulative=table['累積占比 (%)'].tolist()
+    n=table['次數'].astype(int).tolist()
+    # Put individual shares and counts in the diagonal tick labels, not near
+    # the bars or cumulative line. Preserve all categories and hover values.
+    tick_labels=[f'{name}<br>{v:.2f}% ({k}次)' for name,v,k in zip(names,pct,n)]
+    # For dense plots, label evenly spaced cumulative points plus the 80%
+    # crossing and endpoint, retaining every value on hover.
     boundary=next((i for i,v in enumerate(cumulative) if v>=80),len(names)-1)
-    selected=set(range(len(names))) if len(names)<=6 else {0,boundary,len(names)-1}
+    stride=max(1,int(np.ceil(len(names)/10)))
+    selected=set(range(0,len(names),stride))|{len(names)-1}
+    if stride>1 and all(abs(boundary-i)>=stride for i in selected): selected.add(boundary)
     line_labels=[f'{v:.2f}%' if i in selected else '' for i,v in enumerate(cumulative)]
     fig=go.Figure()
     fig.add_bar(x=names,y=pct,name='異常占比',marker_color='#397fbe' if label=='面漆 Topcoat' else '#318b72',
-                text=[f'{v:.2f}%<br>({k}次)' if len(names)<=10 or i<6 or v>=5 else '' for i,(v,k) in enumerate(zip(pct,n))],textposition=['inside' if v>=15 else 'outside' for v in pct],
-                insidetextanchor='middle',textangle=0,cliponaxis=False,customdata=n,hovertemplate='%{x}<br>占比：%{y:.2f}%<br>次數：%{customdata}次<extra></extra>')
-    fig.add_scatter(x=names,y=cumulative,name='累積占比',mode='lines+markers+text',line=dict(color='#d89038',width=2.5),marker=dict(size=7),
-                    text=line_labels,textposition=['bottom center' if v>=85 else 'top center' for v in cumulative],
-                    cliponaxis=False,hovertemplate='%{x}<br>累積占比：%{y:.2f}%<extra></extra>')
-    fig.add_hline(y=80,line_dash='dot',line_color='#a1a1aa',line_width=1)
-    fig.update_yaxes(range=[0,100],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='占比／累積占比 (%)')
-    fig.update_xaxes(type='category',categoryorder='array',categoryarray=names,tickangle=-30 if len(names)>6 else 0,automargin=True)
-    fig.update_layout(title=f'{label}｜{phase}｜異常 Pareto（{sum(n)} 項次）',template='plotly_white',height=500 if len(names)>6 else 440,
-                      margin=dict(l=40,r=30,t=85,b=105 if len(names)>6 else 70),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),
-                      legend=dict(orientation='h',y=1.12,x=0,yanchor='bottom'),bargap=.35)
+                width=.62,customdata=n,
+                hovertemplate='%{x}<br>異常占比：%{y:.2f}%<br>次數：%{customdata}次<extra></extra>')
+    fig.add_scatter(x=names,y=cumulative,name='累積比例',mode='lines+markers+text',
+                    line=dict(color='#d89537',width=2.5),marker=dict(size=8,color='#d89537'),
+                    text=line_labels,textfont=dict(color='#bf842c',size=12 if len(names)<=10 else 10),
+                    textposition=['bottom center' if v>=90 else 'top center' for v in cumulative],
+                    cliponaxis=False,hovertemplate='%{x}<br>累積比例：%{y:.2f}%<extra></extra>')
+    # Match the reference: clean plot, centered title, legend INSIDE the
+    # upper-left corner (never above the plot where it overlaps the title).
+    font_size=13 if len(names)<=10 else 11
+    # CJK defect names can be long; reserve space for two rotated lines.
+    longest=max(map(len,names),default=0)
+    bottom=max(128,min(285,int(longest*font_size*.76)+58))
+    fig.update_xaxes(type='category',categoryorder='array',categoryarray=names,
+                     tickmode='array',tickvals=names,ticktext=tick_labels,tickangle=-45,
+                     tickfont=dict(size=font_size),automargin=True,showline=True,
+                     linecolor='#414141',linewidth=1,mirror=True,ticks='outside',ticklen=4)
+    fig.update_yaxes(range=[0,100],tickvals=[0,20,40,60,80,100],ticksuffix='%',
+                     title='異常占比／累積比例 (%)',showgrid=True,gridcolor='#e7e7e7',
+                     zeroline=False,showline=True,linecolor='#414141',linewidth=1,
+                     mirror=True,ticks='outside',ticklen=4,automargin=True)
+    # In a strongly concentrated Pareto, the cumulative line may already be
+    # near 100% in the leftmost category. Use clear space on the right instead.
+    concentrated=len(names)>=3 and cumulative[min(1,len(names)-1)]>=85 and cumulative[0]>=65
+    legend_pos=dict(x=.985,y=.50,xanchor='right',yanchor='middle') if concentrated else dict(x=.015,y=.975,xanchor='left',yanchor='top')
+    fig.update_layout(title=dict(text=f'{label}｜{phase}｜異常 Pareto（{sum(n)} 項次）',
+                                 x=.5,xanchor='center',y=.98,yanchor='top',font=dict(size=19)),
+                      template='plotly_white',height=375+bottom,
+                      margin=dict(l=66,r=26,t=66,b=bottom),
+                      font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),
+                      legend=dict(orientation='v',**legend_pos,
+                                  traceorder='reversed',bgcolor='rgba(255,255,255,0.94)',
+                                  bordercolor='#c7c7c7',borderwidth=1,font=dict(size=12)),
+                      bargap=.36)
     return fig
 
 def task3_pareto_view(st,go,tq,phases,label):
