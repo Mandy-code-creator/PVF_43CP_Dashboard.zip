@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1 V5.0'
+APP_VERSION='Task1 V7.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -203,7 +203,7 @@ def markers(t):
             par=re.match(r'\s*\(([^)]{1,65})\)',head)
             if par and not re.search(r'再試|若NG|若OK',par.group(1),re.I):
                 statuses=re.findall(r'(?<![A-Z])(OK|NG)(?![A-Z])',par.group(1),re.I)
-                if len(set(x.upper() for x in statuses))==1: result=statuses[0].upper()
+                if len(set(x.upper() for x in statuses))==1 and not (statuses[0].upper()=='OK' and re.search(r'MEK',par.group(1),re.I)): result=statuses[0].upper()
         if not result and re.search(r'膜厚(?:過高|過低|不足)|色差(?:過大|超規)|表面(?:樣態|品質)(?:不佳|NG)',head,re.I) and RETRY.search(head): result='NG'
         out.append((n,result,m.start()))
     if len(out)>=3:
@@ -614,6 +614,9 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
                 if END_SWITCH.search(lasttext): final='NG'; production='推定退料'; final_basis='換色生產後續訂單；依現場規則推定退料及NG'
                 elif RETURN.search(current_trial_text(lasttext)): final='NG'; production='退料'; final_basis='備註明示留板/退料'
                 elif NO_PRODUCTION.search(current_trial_text(lasttext)): final=latest or 'NG'; production='暫緩投產' if '暫緩投產' in lasttext else '不投產'; final_basis='末次紀錄及生產指示'
+                elif latest=='NG' and pending and not (e['final'] or e['plain']):
+                    final=''; production=UNKNOWN; final_basis='末次實際試塗NG且指示再試；無後續紀錄，最終結果待確認'
+                    flags.add('最終結果待確認')
                 elif latest:
                     final=latest; final_basis='最後實際試塗紀錄；未見後續'
                     if final=='OK': production='可投產' if PRODUCTION_OK.search(lasttext) or APPROVAL.search(lasttext) else UNKNOWN
@@ -857,7 +860,7 @@ FAULTS={
  '黏度異常（方向未註明）':r'(?:黏度|粘度)\s*(?:異常|NG|不符)',
  **SURFACE_DEFECTS,
  SURFACE_UNKNOWN:r'(?:表面(?:品質|樣態|外觀)?|樣態|輥面)(?:與前次生產)?(?:也)?\s*(?:不佳|不良|NG|異常|不符)|輥面樣態不佳',
- 'MEK耐溶劑異常':r'MEK[^,，。;；/\n、]{0,26}?(?:NG|見底漆|脫漆|試驗差)',
+ 'MEK耐溶劑異常':r'MEK(?:(?!OK|合格|通過|NG|見底漆|脫漆|不合格|未達)[^,，。;；/\n、]){0,26}?(?:NG|見底漆|脫漆|試驗差|不合格|未達)',
  '鉛筆硬度異常':r'鉛筆硬度[^,，。;；/\n、]{0,20}?NG',
  '物性異常（項目未註明）':r'物性(?:不符|異常|NG)',
  '塗料不相容':r'不相容','塗料異常（項目未註明）':r'油漆異常|塗料異常',
@@ -960,11 +963,100 @@ def front_nominal_pairs(text):
     t=norm(text); chunks=fault_segments(t)
     hdr=chunks[0][1] if chunks and chunks[0][0] is None else ''
     vals={(float(m.group(1)),float(m.group(2))) for m in FRONT_PAIR_RE.finditer(hdr)}
+    # PNBCE is the front topcoat family; e.g. 46PNBCE18KD(20+7um).
+    # A bare two-layer pair is usable only when the material parser confirms the topcoat.
+    for _,end,code,lay in material_mentions(hdr):
+        if lay!='面漆' or not code.startswith('PNBCE'): continue
+        m=re.match(r'\s*\(\s*('+THICKNESS_NUMBER+r')\s*(?:'+THICKNESS_UNIT+r')?\s*\+\s*('+THICKNESS_NUMBER+r')\s*(?:'+THICKNESS_UNIT+r')?\s*\)',hdr[end:],re.I)
+        if m: vals.add((float(m.group(1)),float(m.group(2))))
     return {pair for pair in vals if pair[0]>0 and pair[1]>0}
 
 def front_primer_values(segment):
     t=norm(segment)
     return {float(m.group(1)) for m in PRIMER_VALUE_RE.finditer(t) if not re.search(r'(?:背面|背)\s*$',t[max(0,m.start()-6):m.start()])}
+
+MEK_TEST_RE=re.compile(r'MEK\s*(?:(\d+(?:\.\d+)?)\s*(?:下|次|回)?\s*)?(?:(?!OK|NG|見底漆|脫漆|合格|通過|未達|不合格)[^,，。;；/\n、]){0,12}?(不合格|未達|見底漆|脫漆|試驗差|NG|OK|合格|通過)(?![A-Z])',re.I)
+MEK_REAR_RE=re.compile(r'背(?:面)?(?:底漆|漆|底)?\s*(?:膜厚|光澤|色差|MEK|[:：]\s*(?:PN|PS|TSB))',re.I)
+THICKNESS_INFERENCE_ROLE='異常原因合理推定（非規格判定）'
+
+def mek_item_records(segment,front=False,rear=False):
+    """Read the MEK item only, never an overall trial result; retain original match."""
+    t=norm(segment); out=[]
+    for m in MEK_TEST_RE.finditer(t):
+        prefix=re.split(r'[,，。;；/\n、]',t[:m.start()])[-1]
+        if re.search(r'若|假如|預計|目標|標準|要求|規格|需達|至少|不得|確認是否|待測|再測|未測',prefix): continue
+        if re.search(r'未見底漆|不見底漆|沒有見底漆|無見底漆|未脫漆|無脫漆',m.group()): continue
+        direct=DIRECT_FAULT_LABEL.search(prefix)
+        if direct:
+            lay=layer_name(direct.group().strip().rstrip('的之'))
+        elif '見底漆' in m.group() and front and not rear:
+            # The visible primer is underneath the tested topcoat, not the failing layer.
+            lay='面漆'
+        elif front and not rear: lay='面漆'
+        else: lay='塗層未確認'
+        result='OK' if m.group(2).upper() in ('OK','合格','通過') else 'NG'
+        out.append((lay,result,m.group(),m.start(),m.end()))
+    return out
+
+def front_paired_measurements(segment,explicit_front_only=False):
+    """Subtract paired primer from total on the SAME measurement line, never across N/S or trials."""
+    # Adjacent fields such as 膜厚20.2um底漆2.0um are also valid when units are explicit.
+    pattern=r'(?<![背底漆面正總])(?:正面(?:漆)?總膜厚|正面膜厚|總膜厚|膜厚)\s*[:：=]?\s*('+THICKNESS_NUMBER+r')\s*(?:(?:'+THICKNESS_UNIT+r')\s*[/／,，、 ]*|[/／,，、 ]+)\s*(?:正面底漆|正底漆|面底漆|底漆|面底|正底)\s*(?:膜厚)?\s*[:：=]?\s*('+THICKNESS_NUMBER+r')\s*'+THICKNESS_UNIT+r'(?![A-Za-z0-9])'
+    out=[]
+    for line in norm(segment).splitlines():
+        if MEK_REAR_RE.search(line) or re.search(r'背面|背底|背漆',line): continue
+        for m in re.finditer(pattern,line,re.I):
+            if explicit_front_only and not m.group().startswith('正面'): continue
+            total,prime=map(float,m.groups())
+            if total>=prime>0: out.append((total-prime,prime))
+    return out
+
+def paired_front_thickness_targets(category,segment,clause,match,scope_nominals,front,rear):
+    """Use declared abnormal direction and paired measurements, never create NG from readings alone.
+    Return None if inapplicable; [] for a known paired reading without a defensible layer assignment.
+    The existing 20% nominal-deviation rule is a recognition threshold, not a tolerance.
+    """
+    if category not in ('膜厚不足','膜厚過高') or not front:
+        return None,''
+    prefix=clause[:match.start()]
+    # A named layer wins; a front-total label is not a layer name.
+    if DIRECT_FAULT_LABEL.search(prefix) and not ('總膜厚' in match.group() and re.search(r'正面漆\s*$',prefix)):
+        return None,''
+    explicit_front=bool(re.search(r'正面(?:漆)?\s*$',prefix))
+    if re.search(r'正背面|正[、及與和]背面|正面[及與和]背面|背面|背底|背漆',prefix):
+        return None,''
+    if rear and not explicit_front: return None,''
+    values=front_paired_measurements(segment,explicit_front_only=rear)
+    if len(scope_nominals)!=1 or not values:
+        return None,''
+    top,primer=next(iter(scope_nominals))
+    sign=-1 if category=='膜厚不足' else 1
+    targets=[]
+    # Multiple paired readings must support the same direction; no copying of another attempt.
+    for lay,nom,index in [('面漆',top,0),('底漆',primer,1)]:
+        if all(sign*(pair[index]-nom)/nom+1e-12>=PRIMER_INFERENCE_SHORTFALL for pair in values):
+            targets.append((lay,True))
+    readings='；'.join(f'總膜厚{a+b:.2f}um−底漆{b:.2f}um=面漆{a:.2f}um；面漆偏離{(a-top)/top*100:+.2f}%、底漆偏離{(b-primer)/primer*100:+.2f}%' for a,b in values)
+    reason=f'同次明示{category}；名目面漆{top:g}+底漆{primer:g}um；{readings}；'
+    reason+=('依同次各配對量測及名目偏差至少20%合理推定'+ '、'.join(l for l,_ in targets) if targets else '無塗層符合暫定偏差條件，層別待確認')
+    return targets,reason+'；非品質規格或確認根因'
+
+def mek_thickness_inference(segment,scope_nominals,front,rear):
+    """Only a linked explicit overall NG + MEK evidence + correction + paired measurements.
+    Nominal deviation is supporting evidence, not a specification violation."""
+    if not front or rear or len(scope_nominals)!=1: return []
+    t=norm(segment); measurements=front_paired_measurements(t)
+    if not measurements: return []
+    top,primer=next(iter(scope_nominals))
+    tests=mek_item_records(t,front,rear)
+    top_tests=[x for x in tests if x[0]=='面漆']
+    result={x[1] for x in top_tests}
+    evidence='；'.join(f'面漆{a:g}um／底漆{b:g}um' for a,b in measurements)
+    if result=={'NG'} and any('見底漆' in x[2] for x in top_tests) and re.search(r'(?:調整|調高|增加|提高|加厚)(?:面漆)?膜厚',t) and all(a<=top*(1-PRIMER_INFERENCE_SHORTFALL)+1e-9 for a,b in measurements):
+        return [('面漆','膜厚不足','MEK耐溶劑異常',f'同次MEK見底漆及調整膜厚；名目{top:g}+{primer:g}um；{evidence}；面漆均低於名目至少20%，合理推定，非規格下限/唯一根因')]
+    if result=={'OK'} and re.search(r'(?<!背)(?:正面底漆|正底漆|面底漆|底漆)\s*(?:添加|加入|補加|加)\s*(?:稀釋劑|溶劑)',t) and all(b>=primer*(1+PRIMER_INFERENCE_SHORTFALL)-1e-9 for a,b in measurements):
+        return [('底漆','膜厚過高','',f'同次面漆MEK OK、底漆加溶劑再試；名目{top:g}+{primer:g}um；{evidence}；底漆均高於名目至少20%，合理推定，非確認超規或唯一根因')]
+    return []
 
 def nominal_primer_shortage(segment, clause, match, scope_nominals):
     """Return (layer override or None, evidence). Direct fault layer wins.
@@ -1086,6 +1178,8 @@ def extract_faults(events, links, detail=None):
                     final=re.search(r'最終試塗結果\s*[:：]?',segment)
                     if final: pieces=[(None,'次序未註明',segment[:final.start()]),(None,'最終試塗（次序待核對）',segment[final.start():])]
                 for trial,stage,seg in pieces:
+                    front=bool(materials['面漆'][0] or scope_layer=='面漆')
+                    rear=bool(materials['背底漆'][0] or materials['背面漆'][0] or MEK_REAR_RE.search(seg))
                     recorded_actions=action_records(seg,materials)
                     action=[a for _,a in recorded_actions]
                     adjustment_targets=list(dict.fromkeys(l for l,_ in recorded_actions))
@@ -1144,19 +1238,36 @@ def extract_faults(events, links, detail=None):
                             # Intercoat incompatibility is not evidence identifying a single defective coat.
                             if category=='塗料不相容' and len({layer_name(x.group()) for x in LAYER_RE.finditer(clause[:m.end()])})>=2:
                                 targets=[('塗層未確認',False)]
-                            thickness_evidence=''
-                            if category=='膜厚不足' and (trial is not None or event.get('試塗次數')==1) and not stage.startswith('最終') and len(targets)==1:
-                                override,thickness_evidence=nominal_primer_shortage(seg,clause,m,row_nominals)
-                                if override is not None and (targets[0][1] or targets[0][0] in ('塗層未確認','正面（層別未明）')):
-                                    targets=[(override,override=='底漆')]
-                                else:
-                                    thickness_evidence=''
+                            if category=='MEK耐溶劑異常':
+                                if re.search(r'未見底漆|不見底漆|沒有見底漆|無見底漆|未脫漆|無脫漆',m.group()) or re.search(r'若|假如|預計|目標|標準|要求|規格|需達|至少|不得|確認是否|待測|再測|未測',clause[:m.start()]): continue
+                                # MEK150下見底漆 is topcoat failure, not a primer failure.
+                                mt=next((x for x in mek_item_records(clause,front,rear) if x[1]=='NG' and x[2]==m.group()),None)
+                                if mt and mt[0]!='塗層未確認':
+                                    explicit=bool(DIRECT_FAULT_LABEL.search(clause[:m.start()]))
+                                    targets=[(mt[0],not explicit)]
+                                    surface_evidence='MEK試驗露出下層底漆，歸於被測面漆；非底漆本身NG' if '見底漆' in m.group() and mt[0]=='面漆' else '依MEK試驗項目及塗層範圍判定'
+                                elif mt:
+                                    targets=[('塗層未確認',False)]
+                            thickness_evidence=''; thickness_inferred=False; paired_targets=None
+                            if category in ('膜厚不足','膜厚過高') and (trial is not None or event.get('試塗次數')==1) and not stage.startswith('最終') and len(targets)==1 and (targets[0][1] or targets[0][0] in ('塗層未確認','正面（層別未明）')):
+                                paired_targets,thickness_evidence=paired_front_thickness_targets(category,seg,clause,m,row_nominals,front,rear)
+                                if paired_targets is not None:
+                                    targets=paired_targets or [('正面（層別未明）',False)]
+                                    thickness_inferred=bool(paired_targets)
+                                elif category=='膜厚不足' and (not rear or re.search(r'正面(?:漆)?\s*$',clause[:m.start()])):
+                                    override,thickness_evidence=nominal_primer_shortage(seg,clause,m,row_nominals)
+                                    if override is not None:
+                                        targets=[(override,override=='底漆')]
+                                        thickness_inferred=override=='底漆'
+                                    else:
+                                        thickness_evidence=''
                             causal=list(re.finditer(r'導致|造成|引起|致使',clause)); role='異常現象'; related=[]
                             for cm in causal:
                                 if m.end()<=cm.start():
                                     role='紀錄所述原因'; related.extend(k for k,mm in matches if mm.start()>=cm.end())
                                 elif m.start()>=cm.end():
                                     related.extend(k for k,mm in matches if mm.end()<=cm.start())
+                            if thickness_inferred: role=THICKNESS_INFERENCE_ROLE
                             if category==SURFACE_UNKNOWN and any(k in SURFACE_DEFECTS for k,_ in matches): continue
                             for lay,inf in targets:
                                 t=trial; stg=stage
@@ -1165,9 +1276,26 @@ def extract_faults(events, links, detail=None):
                                 if t==1 and status==UNKNOWN: status=event.get('首次試塗結果',UNKNOWN)
                                 if t is None and stage.startswith('最終'): status=event.get('最終試塗結果',UNKNOWN)
                                 code,batch=materials.get(lay,('',''))
+                                if lay=='面漆':
+                                    source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
+                                    if len(source_batches)==1: batch=next(iter(source_batches))
                                 items.append({'事件編號':eid,'試塗序次':t if t else np.nan,'試塗階段':stg,'試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定' if inf else '未確認' if '未明' in lay or lay=='塗層未確認' else '明示／製程','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':role,'關聯異常':' / '.join(dict.fromkeys(related)),'同段處置紀錄':' / '.join(action),'調整對象':' / '.join(adjustment_targets),'匹配詞':m.group(),'原始列號':str(r['原始列號']),'判定依據':clause+(' ｜ '+thickness_evidence if thickness_evidence else '')+(' ｜ '+surface_evidence if surface_evidence else '')})
+                    # Do not infer a thickness fault on a normal OK trial or an unlocated summary.
+                    t=trial if trial is not None else (1 if event.get('試塗次數')==1 and not stage.startswith('最終') else None)
+                    status=observations.get((eid,t),UNKNOWN)
+                    if t==1 and status==UNKNOWN: status=event.get('首次試塗結果',UNKNOWN)
+                    if t is not None and status=='NG':
+                        for lay,category,related,evidence in mek_thickness_inference(seg,row_nominals,front,rear):
+                            if any(x['試塗序次']==t and x['異常塗層']==lay and x['異常內容'].startswith('膜厚') for x in items): continue
+                            code,batch=materials.get(lay,('',''))
+                            if lay=='面漆':
+                                source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
+                                if len(source_batches)==1: batch=next(iter(source_batches))
+                            items.append({'事件編號':eid,'試塗序次':t,'試塗階段':'第'+str(t)+'次','試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':THICKNESS_INFERENCE_ROLE,'關聯異常':related,'同段處置紀錄':' / '.join(action),'調整對象':' / '.join(adjustment_targets),'匹配詞':'同次MEK／膜厚實測／調整紀錄','原始列號':str(r['原始列號']),'判定依據':evidence})
         merged={}
         def merge_evidence(a,b):
+            if b['層別判定']=='明示／製程' and a['層別判定']!='明示／製程':
+                a['層別判定']='明示／製程'
             for col in ['原始列號','判定依據','匹配詞','關聯異常','同段處置紀錄','調整對象','異常角色']:
                 a[col]=' ｜ '.join(dict.fromkeys(x for v in [a[col],b[col]] for x in str(v).split(' ｜ ') if x))
         for item in items:
@@ -1394,7 +1522,7 @@ def browser_review_component(namespace,command):
     return component(namespace=namespace,command=command,key='pvf_browser_'+namespace,default=None)
 
 
-TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
+TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常（含個別標記之合理推定）的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
 
 
 TRIAL_LAYERS={'面漆 Topcoat':('面漆',),'底漆 Primer coat':('底漆','背底漆'),'正面底漆 Front primer':('底漆',),'背面底漆 Back primer':('背底漆',)}
@@ -1466,8 +1594,10 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
     base=infer_measured_trial_ok(base,loc,pending)
     # Attach only matched fault records; never copy event-level fault labels to attempts.
     def names(h,include_layer=False):
-        if include_layer: return '；'.join(dict.fromkeys(h['異常塗層']+'：'+h['異常內容']))
-        return '；'.join(dict.fromkeys(h['異常內容']))
+        inferred=(h['異常角色'].fillna('').str.contains(THICKNESS_INFERENCE_ROLE,regex=False)&h['層別判定'].eq('合理推定')) if '異常角色' in h and '層別判定' in h else pd.Series(False,index=h.index)
+        labels=h['異常內容']+pd.Series(np.where(inferred,'（推定）',''),index=h.index)
+        if include_layer: labels=h['異常塗層']+'：'+labels
+        return '；'.join(dict.fromkeys(labels))
     # Display quality status independently of the numeric defect counts.
     # Positive fault evidence always wins, even for an accepted/OK trial.
     pending_ids=set(pending['事件編號'])
@@ -1511,6 +1641,19 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
         if res=='NG': return 'NG（異常項目未確認）'
         return '待確認'
     base['異常紀錄狀態']=[quality_status(k,res) for k,res in zip(keys,results)]
+    # An explicit MEK item OK does not promote the overall trial to OK.
+    event_text=ev.set_index('事件編號')[REMARK].to_dict() if REMARK in ev else {}
+    def item_status(r):
+        context=norm(event_text.get(r['事件編號'],''))
+        front=bool(norm(r.get('面漆代碼','')))
+        rear=bool(MEK_REAR_RE.search(context) or any(l in ('背底漆','背面漆') for _,_,_,l in material_mentions(context)))
+        segments=re.split(r'Excel列\d+[:：]',norm(r.get('試塗證據','')))
+        tests=[x for frag in segments for x in mek_item_records(frag,front,rear) if x[0]=='面漆']
+        states={x[1] for x in tests}
+        return ('／'.join(sorted(states))+'（待核對）' if len(states)>1 else next(iter(states),'未記錄'), '；'.join(dict.fromkeys(x[2] for x in tests)))
+    item_rows=[item_status(r) for _,r in base.iterrows()]
+    base['面漆MEK結果']=[x[0] for x in item_rows]
+    base['面漆MEK紀錄']=[x[1] for x in item_rows]
     base=base.sort_values([DATE,'事件編號','試塗序次']).reset_index(drop=True)
     summary=[]; counts=[]; detail=[]; code=[]
     valid_codes={'面漆 Topcoat':'面漆代碼','正面底漆 Front primer':'底漆代碼'}
@@ -1560,10 +1703,13 @@ TASK1_METHODS=pd.DataFrame([
  ('逐次分析',TRIAL_NOTE),
  ('PVF篩選','僅43CP，依PVF關鍵字、PNB代碼、批號與關聯紀錄辨識；TSBGPC8NQ排除。'),
  ('異常歸屬','按原始備註逐次擷取；面漆、正面底漆、背面底漆及其他層別分開；未定位保留原文。'),
+ ('正面膜厚異常分層','同次明示正面或未指明層別的膜厚不足／過高，且有雙層名目及同一量測列總膜厚、底漆實測，先計算面漆＝總膜厚－底漆；各層於所有同次配對值偏離名目至少20%且方向符合記錄，分別列為推定異常。可同時歸屬兩層；不能獨立證明超規，明示層別優先，不由正常量測新增NG，不跨試次取值。'),
  ('底漆膜厚不足推定','明示膜厚不足且本次底漆實測比正面雙層名目規格的底漆值低至少20%，才合理推定底漆膜厚不足；20%是暫定辨識門檻，非品質規格下限。未記錄膜厚不足不從數值新增異常；明示層別優先，資料不足不分配。'),
  ('表面異常與調整對象','明示層別優先；有面漆試塗證據且無背面歧義時，未明示層別的表面／色差／光澤異常合理推定為面漆。調整對象及內容獨立列示，不視為根因；前後層別不明另列。'),
  ('逐次OK推定','案件最終OK及一般投產，本次有色差E、膜厚、光澤數值，無異常／NG／待核對且無未定位異常，才將未明示結果合理推定OK；採用條件OK另列；不以數值代替規格判定，已明示結果不覆蓋。'),
  ('異常紀錄狀態','明示或合理推定OK且無已定位／未定位異常，列OK（無異常紀錄）；NG無原因列NG（異常項目未確認），不分配塗層；未知／特採待確認及未定位異常分開；已記錄異常優先保留。量測數值不自行判定超規。此狀態僅供稽核，不列入異常次數。'),
+ ('MEK逐次判定','MEK試驗結果獨立於整次OK/NG；面漆MEK見底漆屬被測面漆異常，MEK300下OK僅代表MEK達成，不將整次NG改為OK。未明示背面或底漆試驗且具面漆範圍才推定；不跨次沿用。'),
+ ('MEK與膜厚合理推定','同次整體NG、面漆MEK見底漆、調整膜厚及成對總膜厚/底漆量測支持面漆短少時，另列面漆膜厚不足（推定）；同次整體NG、面漆MEK OK、底漆加溶劑且底漆明顯厚於名目時，另列底漆膜厚過高（推定）。所有同次配對讀值與名目差至少20%為暫定辨識條件，非規格或確定根因。推定異常納入紀錄率但個別標記，同一塗層同次僅計一次。'),
  ('改善幅度','(前期紀錄率－末期紀錄率)÷前期紀錄率×100%；前期為零或無分母不計。'),
  ('異常率限制','所有塗層使用同期間同訂單類型已知總試塗次數為分母；非塗層實際不良率，紀錄完整度及色號組成可能影響。')
 ],columns=['項目','說明'])
@@ -1898,7 +2044,7 @@ def main():
         if result_filter!='全部結果': show=show[show['試塗結果'].eq(result_filter)]
         if query: show=show[show['訂單號碼'].fillna('').str.contains(query,regex=False,case=False)|show['事件編號'].str.contains(query,regex=False,case=False)]
         st.caption(f'試塗明細：{len(show)} 次；每列為一次試塗。OK且無異常紀錄時顯示「無異常紀錄」；NG原因未明、結果未明及異常次序未明分開顯示。')
-        cols=['改善階段',DATE,'訂單號碼','事件編號','試塗序次','試塗結果','結果依據','面漆代碼','本次面漆批號','底漆代碼','異常紀錄狀態','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','層別合理推定','調整對象','調整內容','異常序次待核']
+        cols=['改善階段',DATE,'訂單號碼','事件編號','試塗序次','試塗結果','結果依據','面漆代碼','本次面漆批號','底漆代碼','異常紀錄狀態','面漆MEK結果','面漆MEK紀錄','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','層別合理推定','調整對象','調整內容','異常序次待核']
         st.dataframe(show[cols],hide_index=True,use_container_width=True,height=540)
         with st.expander('逐次異常原文／結果判定依據'):
             st.dataframe(show[TRIAL_KEY+['試塗結果','結果依據','原始列號','試塗證據']],hide_index=True,use_container_width=True)
@@ -1923,7 +2069,7 @@ def main():
             for name,fig in task1_layer_charts(raw,phases,label).items():
                 st.plotly_chart(fig,use_container_width=True,key=name,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','filename':name,'scale':2}})
         st.caption(TRIAL_NOTE)
-        st.caption('底漆膜厚不足：明示異常層別優先；未明示時，依同次實測及雙層名目規格判定。低於名目至少20%為暫定合理推定門檻，非品質規格。')
+        st.caption('膜厚異常：明示層別優先；正面總膜厚異常時，依同次總膜厚−底漆計算面漆，分層比對雙層名目。各層偏離至少20%且方向相符為暫定推定門檻，非品質規格。')
         with st.expander('本塗層各次異常來源'):
             st.dataframe(ft[ft['異常塗層'].isin(TRIAL_LAYERS[label])],hide_index=True,use_container_width=True)
     else:
