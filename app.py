@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1 V3.0'
+APP_VERSION='Task1 V5.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -546,14 +546,16 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         elif p and p!=active['primer']: active['flags'].add('底漆代碼不一致')
         if not active['top']: active['top']=top
         active['rows'].append({**r,'_handover':handover}); active['last_date']=r[DATE]; active['last_clock']=r['_clock']
+        all_positions=sorted({p for _,_,p in markers(t)}|{p for _,_,p in mark})
         for n,res,pos in mark:
+            next_pos=next((p for p in all_positions if p>pos),len(t))
             old=active['obs'].get(n,{'res':'','text':[]})
             if old['res'] and res and old['res']!=res: active['flags'].add(f'第{n}次結果衝突'); old['res']=''
             elif res: old['res']=res
             heading=t[pos:].split('\n',1)[0]
             if res=='NG' and not re.search(r'(?<![A-Z])NG(?![A-Z])',heading,re.I) and RETRY.search(heading): old['inferred']=True
             if cross_pass_inferred: old['inferred']=True
-            old['text'].append(f"Excel列{r['原始列號']}："+t[pos:pos+180]); active['obs'][n]=old
+            old['text'].append(f"Excel列{r['原始列號']}："+t[pos:next_pos]); active['obs'][n]=old
         if fr: active['final']=fr
         if plain: active['plain']=plain
         current_t=current_trial_text(t); active['hard_closed']=bool(STOP.search(current_t) or RETURN.search(current_t) or NO_PRODUCTION.search(current_t) or END_SWITCH.search(current_t)); active['closed']=bool(active['hard_closed'] or (mark and mark[-1][1]=='OK'))
@@ -582,7 +584,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         if '推定' in final_basis: flags.add('最終結果/生產判定含推定，請核對')
         if chosen and chosen in obs and final=='OK':
             if obs[chosen]['res']=='NG': flags.add('採用條件與明示NG矛盾'); final= ''; production=UNKNOWN; final_basis+='；採用條件與明示NG矛盾'; terminal=False
-            elif not obs[chosen]['res']: obs[chosen]['res']='OK'; obs[chosen]['inferred']=True
+            elif not obs[chosen]['res']: obs[chosen]['res']='OK'; obs[chosen]['inferred']=True; obs[chosen]['selected_ok']=True
         if chosen and chosen not in obs: flags.add('採用次序無實測紀錄，請核對')
         first=obs.get(1,{}).get('res','')
         explicit_total=re.search(r'試塗\s*(?:共|合計)\s*('+NUM+r')\s*次|(?:共|合計)試塗\s*('+NUM+r')\s*次',ts)
@@ -693,7 +695,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         reason=' / '.join(tags)
         repeat='是' if (pd.notna(lower) and lower>=2) or (pd.notna(n) and n>=2) else ('否' if n==1 else UNKNOWN)
         result.append({'事件編號':e['id'],DATE:e['date'],'線別':'43CP','訂單號碼':e['order'],'訂單類型':order_type,'PASS類別':('跨PASS ('+' / '.join('第'+x+'PASS' for x in sorted(e['passes']))+')') if len(e.get('passes',set()))>1 else ('第'+e['pass']+'PASS') if e['pass'] else ('單PASS' if e['actual']=='單PASS' else 'PASS待確認' if order_type==MULTI else '一般'), '底漆代碼':e['primer'],'面漆代碼':e['top'],'塗料批號':' / '.join(sorted(e['batches'])),'PVF判定依據':' / '.join(sorted(e['evidence'])),'實際試塗方式':e['actual'],'PASS變更':e['changed'],'試塗次數':n,'推定試塗次數':suggested,'推定首次結果':inferred_first,'次數判定方式':method,'次數判定依據':basis,'已知至少次數':lower,'首次試塗結果':first or UNKNOWN,'最終試塗結果':final or UNKNOWN,'生產判定':production,'最終結果判定依據':final_basis,'採用試塗次序':chosen or np.nan,'重複試塗':repeat,MIN:downtime,'異常標籤':reason,'主要異常':UNKNOWN,'調整方式':'','異常現象':'','異常原因':'','資料狀態':'待確認' if flags else '已確認','確認事項':'；'.join(sorted(flags)), '納入分析':True,'來源筆數':len(e['rows']),'原始列號':', '.join(str(r['原始列號']) for r in e['rows']),REMARK:ts})
-        for k,v in sorted(obs.items()): detail.append({'事件編號':e['id'],'試塗序次':ordinal_map.get(k,k),'原始試塗序次':k,'紀錄結果':v['res'] or UNKNOWN,'結果判定方式':'依紀錄合理推定' if v.get('inferred') else ('明確紀錄' if v['res'] else '未註明'),'原始片段':'\n'.join(v['text'])})
+        for k,v in sorted(obs.items()): detail.append({'事件編號':e['id'],'試塗序次':ordinal_map.get(k,k),'原始試塗序次':k,'紀錄結果':v['res'] or UNKNOWN,'結果判定方式':'依採用條件及最終OK推定' if v.get('selected_ok') else '依紀錄合理推定' if v.get('inferred') else ('明確紀錄' if v['res'] else '未註明'),'原始片段':'\n'.join(v['text'])})
     cols=['事件編號',DATE,'線別','訂單號碼','訂單類型','PASS類別','底漆代碼','面漆代碼','塗料批號','PVF判定依據','實際試塗方式','PASS變更','試塗次數','推定試塗次數','推定首次結果','次數判定方式','次數判定依據','已知至少次數','首次試塗結果','最終試塗結果','生產判定','最終結果判定依據','採用試塗次序','重複試塗',MIN,'異常標籤','主要異常','調整方式','異常現象','異常原因','資料狀態','確認事項','納入分析','來源筆數','原始列號',REMARK]
     # Public data and audit are scoped exclusively to PVF trial events.
     # Full 43CP rows and global batch index are internal lookup data only.
@@ -1392,7 +1394,7 @@ def browser_review_component(namespace,command):
     return component(namespace=namespace,command=command,key='pvf_browser_'+namespace,default=None)
 
 
-TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常的試塗次數／已知總試塗次數；非實際不良率，未記錄不代表無異常。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
+TRIAL_NOTE='逐次分析以事件編號＋試塗序次為唯一鍵；同次可有多項異常，但同層同項僅計一次。底漆合計含正面、背面底漆，同次同項只計一次。異常紀錄率＝有該項已定位異常的試塗次數／已知總試塗次數；非實際不良率；無異常紀錄指備註未記載該項異常，並非各塗層皆經獨立驗證合格。試塗次數、結果、異常未確認者另列，未定位異常不計入次數。各階段紀錄完整度不同時，比例僅供描述比較。'
 
 
 TRIAL_LAYERS={'面漆 Topcoat':('面漆',),'底漆 Primer coat':('底漆','背底漆'),'正面底漆 Front primer':('底漆',),'背面底漆 Back primer':('背底漆',)}
@@ -1401,11 +1403,52 @@ TRIAL_LAYERS={'面漆 Topcoat':('面漆',),'底漆 Primer coat':('底漆','背�
 TRIAL_KEY=['事件編號','試塗序次']
 
 
+
+MEASURED_OK_BASIS='合理推定OK：本次色差／膜厚／光澤實測完整、無異常紀錄，案件最終OK'
+SELECTED_OK_BASIS='依採用條件及最終OK推定'
+# Require actual numerical readings of all three quality items in the same
+# ordinal-specific fragment; a specification or later attempt cannot supply them.
+def complete_trial_measurements(fragment):
+    t=norm(fragment)
+    num=r'[+-]?\d+(?:\.\d+)?'
+    e=bool(re.search(r'(?<![A-Z])(?:Δ?E\*?)\s*[:=]\s*'+num,t,re.I))
+    film=bool(re.search(r'(?:總)?膜厚\s*[:=]?\s*'+num+r'\s*(?:um|μm|µm)(?![A-Za-z0-9])',t,re.I))
+    gloss=bool(re.search(r'光澤\s*[:=]?\s*'+num+r'\s*GU(?![A-Za-z0-9])',t,re.I))
+    return e and film and gloss
+
+def infer_measured_trial_ok(base,loc,pending):
+    """Conservative field convention: complete, clean measurement + normal final OK.
+    A measured attempt with unresolved fault, conflict, or special approval is not promoted.
+    Do not override any known result; distinguish inferred OK from explicit OK.
+    """
+    out=base.copy()
+    positive=set(loc[TRIAL_KEY].itertuples(index=False,name=None))
+    pending_ids=set(pending['事件編號'])
+    bad_text=re.compile(r'(?<![A-Z])NG(?![A-Z])|不合格|不符|超規|不足|過高|過低|異常|不佳|不良|待確認|待判|待核|未確認|再試|重試|暫緩|退料|特採|不相容|未測|未量測|未測試|(?:需要|需|須|必須)調整|疑慮',re.I)
+    for idx,r in out.iterrows():
+        if r['試塗結果']!=UNKNOWN or r['最終試塗結果']!='OK': continue
+        if str(r.get('生產判定','')) not in ('可投產',UNKNOWN): continue
+        if '矛盾' in str(r.get('結果依據','')) or '衝突' in str(r.get('確認事項','')) or '矛盾' in str(r.get('確認事項','')): continue
+        eid=r['事件編號']; n=r['試塗序次']
+        if (eid,n) in positive or eid in pending_ids: continue
+        chosen=pd.to_numeric(r.get('採用試塗次序'),errors='coerce')
+        if pd.notna(chosen) and n>chosen: continue
+        evidence=norm(r.get('試塗證據',''))
+        if not evidence or bad_text.search(evidence): continue
+        # Only actual linked observations, not synthesized rows lacking per-attempt evidence.
+        fragments=re.split(r'Excel列\d+[:：]',evidence)
+        segments=[t for t in fragments[1:] if t.strip()] if len(fragments)>1 else []
+        if not segments or not any(complete_trial_measurements(t) for t in segments): continue
+        out.at[idx,'試塗結果']='OK'
+        out.at[idx,'結果依據']=MEASURED_OK_BASIS
+    return out
+
 def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
     """One row per known attempt; ordinal-specific documented faults only."""
     ev=g.drop_duplicates('事件編號')
     base=ledger[ledger['事件編號'].isin(ev['事件編號'])].copy().drop_duplicates(TRIAL_KEY)
-    base=base.merge(ev[['事件編號','底漆代碼','試塗次數','首次試塗結果','最終試塗結果']],on='事件編號',how='left',validate='many_to_one')
+    extras=[c for c in ['採用試塗次序','生產判定','確認事項'] if c in ev.columns]
+    base=base.merge(ev[['事件編號','底漆代碼','試塗次數','首次試塗結果','最終試塗結果',*extras]],on='事件編號',how='left',validate='many_to_one')
     # A one-attempt event with contradictory first/final results needs confirmation.
     # A final event outcome is never automatically a trial outcome.
     conflict=base['試塗次數'].eq(1)&base['首次試塗結果'].isin(['OK','NG'])&base['最終試塗結果'].isin(['OK','NG'])&base['首次試塗結果'].ne(base['最終試塗結果'])
@@ -1420,18 +1463,33 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
     pending=f[f['_matched'].ne(True)].drop(columns='_matched').copy()
     pending['待核原因']=np.where(pending['試塗序次'].isna(),'異常試塗序次未確認','無對應已知試塗次序／超出確認次數')
     loc=f[f['_matched'].eq(True)].drop(columns='_matched').drop_duplicates(TRIAL_KEY+['異常塗層','異常內容'])
+    base=infer_measured_trial_ok(base,loc,pending)
     # Attach only matched fault records; never copy event-level fault labels to attempts.
     def names(h,include_layer=False):
         if include_layer: return '；'.join(dict.fromkeys(h['異常塗層']+'：'+h['異常內容']))
         return '；'.join(dict.fromkeys(h['異常內容']))
+    # Display quality status independently of the numeric defect counts.
+    # Positive fault evidence always wins, even for an accepted/OK trial.
+    pending_ids=set(pending['事件編號'])
+    observed=set(loc[TRIAL_KEY].itertuples(index=False,name=None))
+    others=loc[~loc['異常塗層'].isin(('面漆','底漆','背底漆'))]
+    unresolved_layers=others[~others['異常塗層'].isin(('製程因素','背面漆'))]
+    ambiguous_keys=set(unresolved_layers[TRIAL_KEY].itertuples(index=False,name=None))
+    keys=list(base[TRIAL_KEY].itertuples(index=False,name=None))
+    results=base['試塗結果'].tolist()
+    def missing_label(k,res,other=False):
+        if k[0] in pending_ids: return '待核對（異常次序未明）'
+        if k in ambiguous_keys and not other: return '層別待確認'
+        if res=='NG' and k not in observed: return '異常項目未確認' if other else '層別待確認'
+        if res in (UNKNOWN,'特採','特採待確認'): return '待確認'
+        return '無異常紀錄'
     layer_cols={'面漆異常 Topcoat':('面漆',),'正面底漆異常':('底漆',),'背面底漆異常':('背底漆',),'底漆異常 Primer':('底漆','背底漆')}
     for col,layers in layer_cols.items():
         h=loc[loc['異常塗層'].isin(layers)]
         group={k:names(v,col=='底漆異常 Primer') for k,v in h.groupby(TRIAL_KEY)}
-        base[col]=[group.get(k,'未記錄') for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
-    others=loc[~loc['異常塗層'].isin(('面漆','底漆','背底漆'))]
+        base[col]=[group.get(k,missing_label(k,res)) for k,res in zip(keys,results)]
     group={k:names(v,True) for k,v in others.groupby(TRIAL_KEY)}
-    base['其他／層別未明異常']=[group.get(k,'未記錄') for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
+    base['其他／層別未明異常']=[group.get(k,missing_label(k,res,other=True)) for k,res in zip(keys,results)]
     infer=loc[loc['層別判定'].eq('合理推定')] if '層別判定' in loc else loc.iloc[:0]
     infomap={key:names(h,True) for key,h in infer.groupby(TRIAL_KEY)}
     base['層別合理推定']=[infomap.get(k,'') for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
@@ -1445,10 +1503,14 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
     for col in ['調整對象','調整內容']:
         amap={key:'；'.join(dict.fromkeys(h[col].astype(str))) for key,h in adj_loc.groupby(TRIAL_KEY)}
         base[col]=[amap.get(k,'未記錄') for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
-    pending_ids=set(pending['事件編號'])
     base['異常序次待核']=np.where(base['事件編號'].isin(pending_ids),'同事件有未定位異常（不分配至本次）','')
-    observed=set(loc[TRIAL_KEY].itertuples(index=False,name=None))
-    base['異常紀錄狀態']=['有已定位異常' if k in observed else '無逐次異常紀錄（非確認無異常）' for k in base[TRIAL_KEY].itertuples(index=False,name=None)]
+    def quality_status(k,res):
+        if k in observed: return 'OK（有異常紀錄）' if res=='OK' else '有已定位異常'
+        if k[0] in pending_ids: return '待核對（異常次序未明）'
+        if res=='OK': return 'OK（無異常紀錄）'
+        if res=='NG': return 'NG（異常項目未確認）'
+        return '待確認'
+    base['異常紀錄狀態']=[quality_status(k,res) for k,res in zip(keys,results)]
     base=base.sort_values([DATE,'事件編號','試塗序次']).reset_index(drop=True)
     summary=[]; counts=[]; detail=[]; code=[]
     valid_codes={'面漆 Topcoat':'面漆代碼','正面底漆 Front primer':'底漆代碼'}
@@ -1458,7 +1520,7 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None):
     for phase in phases:
         b=base[base['改善階段'].eq(phase)]; h=loc[loc['改善階段'].eq(phase)]; e=ev[ev['改善階段'].eq(phase)]
         n=len(b); ok=int(b['試塗結果'].eq('OK').sum()); ng=int(b['試塗結果'].eq('NG').sum()); special=int(b['試塗結果'].isin(['特採','特採待確認']).sum())
-        summary.append({'改善階段':phase,'已知總試塗次數':n,'OK次數':ok,'NG次數':ng,'特採／待確認次數':special,'結果未確認次數':n-ok-ng-special,'有定位異常試塗次數':count_keys(h),'無定位異常紀錄次數':n-count_keys(h),'試塗次數未確認案件':int(e['試塗次數'].isna().sum()),'未定位異常紀錄數':int(pending['改善階段'].eq(phase).sum())})
+        summary.append({'改善階段':phase,'已知總試塗次數':n,'OK次數':ok,'OK無異常紀錄次數':int(b['異常紀錄狀態'].eq('OK（無異常紀錄）').sum()),'OK量測推定次數':int((b['試塗結果'].eq('OK')&b['結果依據'].eq(MEASURED_OK_BASIS)).sum()),'OK採用條件次數':int((b['試塗結果'].eq('OK')&b['結果依據'].eq(SELECTED_OK_BASIS)).sum()),'NG次數':ng,'特採／待確認次數':special,'結果未確認次數':n-ok-ng-special,'有定位異常試塗次數':count_keys(h),'無定位異常紀錄次數':n-count_keys(h),'試塗次數未確認案件':int(e['試塗次數'].isna().sum()),'未定位異常紀錄數':int(pending['改善階段'].eq(phase).sum())})
         for label,layers in TRIAL_LAYERS.items():
             all_layer=loc[loc['異常塗層'].isin(layers)]
             q=h[h['異常塗層'].isin(layers)]
@@ -1500,6 +1562,8 @@ TASK1_METHODS=pd.DataFrame([
  ('異常歸屬','按原始備註逐次擷取；面漆、正面底漆、背面底漆及其他層別分開；未定位保留原文。'),
  ('底漆膜厚不足推定','明示膜厚不足且本次底漆實測比正面雙層名目規格的底漆值低至少20%，才合理推定底漆膜厚不足；20%是暫定辨識門檻，非品質規格下限。未記錄膜厚不足不從數值新增異常；明示層別優先，資料不足不分配。'),
  ('表面異常與調整對象','明示層別優先；有面漆試塗證據且無背面歧義時，未明示層別的表面／色差／光澤異常合理推定為面漆。調整對象及內容獨立列示，不視為根因；前後層別不明另列。'),
+ ('逐次OK推定','案件最終OK及一般投產，本次有色差E、膜厚、光澤數值，無異常／NG／待核對且無未定位異常，才將未明示結果合理推定OK；採用條件OK另列；不以數值代替規格判定，已明示結果不覆蓋。'),
+ ('異常紀錄狀態','明示或合理推定OK且無已定位／未定位異常，列OK（無異常紀錄）；NG無原因列NG（異常項目未確認），不分配塗層；未知／特採待確認及未定位異常分開；已記錄異常優先保留。量測數值不自行判定超規。此狀態僅供稽核，不列入異常次數。'),
  ('改善幅度','(前期紀錄率－末期紀錄率)÷前期紀錄率×100%；前期為零或無分母不計。'),
  ('異常率限制','所有塗層使用同期間同訂單類型已知總試塗次數為分母；非塗層實際不良率，紀錄完整度及色號組成可能影響。')
 ],columns=['項目','說明'])
@@ -1753,7 +1817,14 @@ def main():
         f1,_=extract_faults(ed,links,details)
         with st.expander('原始異常辨識與判定依據'):
             st.dataframe(f1,hide_index=True,use_container_width=True)
-        st.download_button('下載原始資料核對 Excel',excel_bytes({**event_export_tables(ed),'異常辨識':f1,'試塗明細':details,'來源紀錄':links,'PVF待核對':candidates}),'PVF_資料核對.xlsx')
+        # The review page includes the same standardized attempt-level results as analysis.
+        audit_events=ed[ed['納入分析'].fillna(False)&ed[DATE].notna()].copy()
+        audit_events['改善階段']='整體期間'
+        review_tq=trial_quality_analysis(audit_events,trial_ledger(audit_events,details,links),f1,['整體期間'],extract_trial_adjustments(audit_events,links))
+        with st.expander('逐次標準化結果（含OK推定及依據）',expanded=True):
+            rc=['事件編號','訂單號碼','試塗序次','試塗結果','結果依據','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','調整對象','調整內容']
+            st.dataframe(review_tq['逐次異常明細'][rc],hide_index=True,use_container_width=True)
+        st.download_button('下載原始資料核對 Excel',excel_bytes({**event_export_tables(ed),'逐次標準化結果':review_tq['逐次異常明細'],'逐次結果總覽':review_tq['各階段試塗總覽'],'異常辨識':f1,'原始試塗明細':details,'來源紀錄':links,'PVF待核對':candidates}),'PVF_資料核對.xlsx')
         with st.expander('還原自動擷取結果（清除本次資料人工修正）'):
             reset=st.checkbox('確認清除本次資料的已儲存人工確認紀錄')
             if st.button('清除並還原',disabled=not reset or bool((remote and key not in store['loaded']) or (not remote and not browser_ready))):
@@ -1811,8 +1882,8 @@ def main():
     columns=st.columns(len(phases))
     for c,(_,r) in zip(columns,summary.iterrows()):
         c.metric(r['改善階段']+'｜已知試塗次數',f"{int(r['已知總試塗次數'])} 次")
-    st.dataframe(summary[['改善階段','已知總試塗次數','OK次數','NG次數','特採／待確認次數','結果未確認次數','試塗次數未確認案件','未定位異常紀錄數']],hide_index=True,use_container_width=True)
-    st.caption(f'未選期間：{len(outside)} 件（不納入比較）；已確認與合理推定的試塗次數皆保留原始判定依據。')
+    st.dataframe(summary[['改善階段','已知總試塗次數','OK次數','OK無異常紀錄次數','OK量測推定次數','OK採用條件次數','NG次數','特採／待確認次數','結果未確認次數','試塗次數未確認案件','未定位異常紀錄數']],hide_index=True,use_container_width=True)
+    st.caption(f'未選期間：{len(outside)} 件（不納入比較）；OK無異常紀錄、量測推定與採用條件次數皆為OK總數的子項（可重疊，不可相加），原始證據可追溯。')
     st.divider()
     view=st.radio('分析內容',['逐次試塗明細','面漆 Topcoat','底漆 Primer coat','待確認與來源證據'],horizontal=True,label_visibility='collapsed',key='task1_view')
     base=tq['逐次異常明細']; ft=tq['已定位異常來源']
@@ -1826,8 +1897,8 @@ def main():
         if phase_filter!='全部階段': show=show[show['改善階段'].eq(phase_filter)]
         if result_filter!='全部結果': show=show[show['試塗結果'].eq(result_filter)]
         if query: show=show[show['訂單號碼'].fillna('').str.contains(query,regex=False,case=False)|show['事件編號'].str.contains(query,regex=False,case=False)]
-        st.caption(f'試塗明細：{len(show)} 次；每列為一次試塗。未記錄不代表確認無異常。')
-        cols=['改善階段',DATE,'訂單號碼','事件編號','試塗序次','試塗結果','面漆代碼','本次面漆批號','底漆代碼','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','層別合理推定','調整對象','調整內容','異常序次待核']
+        st.caption(f'試塗明細：{len(show)} 次；每列為一次試塗。OK且無異常紀錄時顯示「無異常紀錄」；NG原因未明、結果未明及異常次序未明分開顯示。')
+        cols=['改善階段',DATE,'訂單號碼','事件編號','試塗序次','試塗結果','結果依據','面漆代碼','本次面漆批號','底漆代碼','異常紀錄狀態','面漆異常 Topcoat','正面底漆異常','背面底漆異常','其他／層別未明異常','層別合理推定','調整對象','調整內容','異常序次待核']
         st.dataframe(show[cols],hide_index=True,use_container_width=True,height=540)
         with st.expander('逐次異常原文／結果判定依據'):
             st.dataframe(show[TRIAL_KEY+['試塗結果','結果依據','原始列號','試塗證據']],hide_index=True,use_container_width=True)
