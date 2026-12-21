@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–3 V22.0'
+APP_VERSION='Task1–4 V23.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -3198,6 +3198,187 @@ def combined_view(st,go,tq,production,audit,phases,windows):
 
 
 
+# Report export uses editable native PowerPoint shapes and tables.
+# No Plotly image export / Kaleido required.
+def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_layers=False,mode=COMBINED_MODES[0]):
+    from pptx import Presentation
+    from pptx.util import Inches,Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE,MSO_CONNECTOR
+    from pptx.enum.text import PP_ALIGN,MSO_ANCHOR
+    prs=Presentation(); prs.slide_width=Inches(13.333); prs.slide_height=Inches(7.5)
+    navy='#203344'; blue='#397fbe'; green='#32978c'; orange='#d89537'; gray='#64748b'; pale='#e9eef2'
+    def rgb(c): return RGBColor.from_string(c.lstrip('#'))
+    def txt(sl,x,y,w,h,text,size=15,color=navy,bold=False,align=None):
+        sh=sl.shapes.add_textbox(Inches(x),Inches(y),Inches(w),Inches(h))
+        tf=sh.text_frame; tf.clear(); tf.word_wrap=True; tf.margin_left=tf.margin_right=Inches(.025); tf.margin_top=tf.margin_bottom=Inches(.01)
+        p=tf.paragraphs[0]; p.text=str(text); p.font.name='Microsoft JhengHei'; p.font.size=Pt(size); p.font.bold=bold; p.font.color.rgb=rgb(color)
+        if align is not None: p.alignment=align
+        return sh
+    def rect(sl,x,y,w,h,color):
+        if h<=0 or w<=0: return
+        sh=sl.shapes.add_shape(MSO_SHAPE.RECTANGLE,Inches(x),Inches(y),Inches(w),Inches(h)); sh.fill.solid(); sh.fill.fore_color.rgb=rgb(color); sh.line.fill.background(); return sh
+    def line(sl,x1,y1,x2,y2,color='#ccd4db',width=1):
+        sh=sl.shapes.add_connector(MSO_CONNECTOR.STRAIGHT,Inches(x1),Inches(y1),Inches(x2),Inches(y2)); sh.line.color.rgb=rgb(color); sh.line.width=Pt(width)
+    def slide(title,foot=''):
+        sl=prs.slides.add_slide(prs.slide_layouts[6]); rect(sl,.42,.32,.08,.54,blue); txt(sl,.62,.25,12.1,.7,title,25,bold=True)
+        line(sl,.45,6.95,12.85,6.95)
+        txt(sl,.48,7.01,11.85,.38,foot,10,gray); txt(sl,12.25,7.0,.55,.38,str(len(prs.slides)),10,gray,align=PP_ALIGN.RIGHT)
+        return sl
+    def table(title,frame,note='',nrows=7):
+        if frame.empty: return
+        for offset in range(0,len(frame),nrows):
+            sub=frame.iloc[offset:offset+nrows]; cols=list(sub.columns)
+            sl=slide(title+(f'（{offset//nrows+1}/{int(np.ceil(len(frame)/nrows))}）' if len(frame)>nrows else ''),note)
+            tb=sl.shapes.add_table(len(sub)+1,len(cols),Inches(.50),Inches(1.18),Inches(12.3),Inches(min(5.42,.65*(len(sub)+1)))).table
+            if len(cols)>1:
+                first=min(3.6,max(2.25,12.3/len(cols)*1.35)); tb.columns[0].width=Inches(first)
+                for i in range(1,len(cols)): tb.columns[i].width=Inches((12.3-first)/(len(cols)-1))
+            for j,values in enumerate([cols,*list(sub.itertuples(index=False,name=None))]):
+                for i,v in enumerate(values):
+                    c=tb.cell(j,i); c.text=fmt(v); c.margin_left=c.margin_right=Inches(.07); c.margin_top=c.margin_bottom=Inches(.04); c.vertical_anchor=MSO_ANCHOR.MIDDLE
+                    c.fill.solid(); c.fill.fore_color.rgb=rgb(navy if j==0 else '#f0f4f7' if j%2 else '#ffffff')
+                    for p in c.text_frame.paragraphs:
+                        p.font.name='Microsoft JhengHei'; p.font.size=Pt(15 if len(cols)<=5 else 12); p.font.color.rgb=rgb('#ffffff' if j==0 else navy); p.font.bold=j==0
+                        p.alignment=PP_ALIGN.LEFT if i==0 else PP_ALIGN.CENTER
+    def legend(sl,items,y=1.04):
+        x=1.05
+        for label,color in items:
+            rect(sl,x,y+.065,.22,.15,color); txt(sl,x+.28,y,2.45,.30,label,12); x+=2.8
+    def pareto(title,h,combined=False):
+        if h.empty: return
+        # Keep readable categories on the chart; full counts in the adjacent detail table.
+        h=h.sort_values(['次數','異常項目'],ascending=[False,True]).copy()
+        n=int(h['次數'].sum())
+        if n<=0: return
+        if len(h)>10:
+            rest=h.iloc[9:]; more={'異常項目':f'其他（{len(rest)}類）','次數':int(rest['次數'].sum())}
+            if combined: more.update({'試塗次數':int(rest['試塗次數'].sum()),'生產次數':int(rest['生產次數'].sum())})
+            h=pd.concat([h.iloc[:9],pd.DataFrame([more])],ignore_index=True)
+        h['占比 (%)']=100*h['次數']/n; h['累積占比 (%)']=100*h['次數'].cumsum()/n
+        sl=slide(title+f'（{n}項次）','同次同層同項目去重；占比為異常項次構成，非產品不良率。')
+        legend(sl,[('試塗',blue),('生產',green),('累積比例',orange)] if combined else [('異常占比',blue),('累積比例',orange)])
+        x0,x1,y0,y1=.9,12.55,5.2,1.68
+        for t in range(0,101,20):
+            y=y0-(y0-y1)*t/100; line(sl,x0,y,x1,y); txt(sl,.35,y-.13,.48,.30,f'{t}%',10,gray,align=PP_ALIGN.RIGHT)
+        width=(x1-x0)/len(h); points=[]
+        for i,r in enumerate(h.itertuples(index=False)):
+            # Column names contain punctuation; use iloc row instead.
+            a=h.iloc[i]; x=x0+(i+.5)*width; mag=float(a['占比 (%)']); bar=(y0-y1)*mag/100
+            if combined:
+                ba=(y0-y1)*float(a['試塗次數'])/n; bb=(y0-y1)*float(a['生產次數'])/n
+                rect(sl,x-width*.27,y0-ba,width*.54,ba,blue); rect(sl,x-width*.27,y0-ba-bb,width*.54,bb,green)
+            else: rect(sl,x-width*.27,y0-bar,width*.54,bar,blue)
+            # Percent/count below axis, never colliding with the cumulative labels.
+            txt(sl,x-width*.49,y0+.08,width*.98,.93,str(a['異常項目']),12 if len(h)<=7 else 10,align=PP_ALIGN.CENTER)
+            txt(sl,x-width*.49,6.19,width*.98,.42,f"{mag:.2f}%\n({int(a['次數'])}次)",11,gray,align=PP_ALIGN.CENTER)
+            yy=y0-(y0-y1)*float(a['累積占比 (%)'])/100; points.append((x,yy,float(a['累積占比 (%)'])))
+        for (x,y,_),(xx,yy,_) in zip(points,points[1:]): line(sl,x,y,xx,yy,orange,2.2)
+        for x,y,v in points:
+            dot=sl.shapes.add_shape(MSO_SHAPE.OVAL,Inches(x-.045),Inches(y-.045),Inches(.09),Inches(.09)); dot.fill.solid(); dot.fill.fore_color.rgb=rgb(orange); dot.line.fill.background()
+            txt(sl,x-.46,y-.31,.92,.28,f'{v:.2f}%',11,orange,align=PP_ALIGN.CENTER)
+    def monthly(title,data,scope):
+        d=data[data['範圍'].eq(scope)].copy()
+        if d.empty: return
+        d=d.sort_values(['月份','改善階段'],kind='stable')
+        vmax=max(1,float(d['試塗次數'].max())) if d['試塗次數'].notna().any() else 1
+        tmax=max(1,float(d[DOWNTIME_TOTAL].max())) if d[DOWNTIME_TOTAL].notna().any() else 1
+        vmax=max(4,np.ceil(vmax/4)*4); tmax=max(4,np.ceil(tmax/4)*4)
+        for offset in range(0,len(d),12):
+            h=d.iloc[offset:offset+12]; sl=slide(title+f'（{offset//12+1}/{int(np.ceil(len(d)/12))}）','停機為有效整筆案件分鐘；關聯塗層停機可能重疊，不可相加。缺值留白。')
+            legend(sl,[('試塗次數（左軸）',blue),('總停機 min（右軸）',orange)])
+            x0,x1,y0,y1=.92,12.36,5.48,1.68
+            for n in range(5):
+                y=y0-(y0-y1)*n/4; line(sl,x0,y,x1,y)
+                txt(sl,.3,y-.13,.56,.3,f'{vmax*n/4:.0f}',10,gray,align=PP_ALIGN.RIGHT)
+                txt(sl,12.39,y-.13,.7,.3,f'{tmax*n/4:.0f}',10,gray)
+            w=(x1-x0)/len(h)
+            for i,(_,r) in enumerate(h.iterrows()):
+                x=x0+(i+.5)*w; ph=r['改善階段']; col=['#dce4ee','#e0efec','#f8e7c9'][phases.index(ph) if len(phases)==3 else (0 if ph==phases[0] else 2)]
+                rect(sl,x-w*.47,5.54,w*.94,.12,col)
+                for j,(v,m,c) in enumerate([(r['試塗次數'],vmax,blue),(r[DOWNTIME_TOTAL],tmax,orange)]):
+                    if pd.isna(v): continue
+                    xx=x+(-.23 if j==0 else .02)*w; ht=(y0-y1)*float(v)/m
+                    rect(sl,xx,y0-ht,.21*w,ht,c); txt(sl,xx-.1*w,y0-ht-.28,.41*w,.26,f'{float(v):.0f}',9,c,align=PP_ALIGN.CENTER)
+                txt(sl,x-w*.49,5.76,w*.98,.85,str(r['月份'])[2:].replace('-','/')+'\n'+('前' if ph==phases[0] else '後' if len(phases)==2 else str(phases.index(ph))),10,align=PP_ALIGN.CENTER)
+    # Title and common timing definitions.
+    sl=prs.slides.add_slide(prs.slide_layouts[6]); rect(sl,0,0,13.333,.17,blue)
+    txt(sl,.7,1.02,11.9,.8,'43CP PVF 塗料品質改善成效',34,bold=True)
+    txt(sl,.74,2.02,11.8,.58,'試塗效率｜面漆與底漆｜生產異常',22,gray)
+    for i,(ph,(a,b)) in enumerate(zip(phases,windows)): txt(sl,.76,3.02+i*.50,11.7,.43,f'{ph}：{a:%Y/%m/%d} – {b:%Y/%m/%d}',17)
+    txt(sl,.76,5.12,11.7,.82,('資料來源：試塗原始資料＋PVF生產備註' if prod is not None else '資料來源：試塗原始資料（未上傳生產備註）')+'\n試塗統計：'+mode,16,gray)
+    if len(g):
+        for typ in [NORMAL,MULTI]:
+            sub=g[g['訂單類型'].eq(typ)]
+            if sub.empty: continue
+            ids=set(sub['事件編號']); b=tq['逐次異常明細']; f=tq['已定位異常來源']
+            stq={'逐次異常明細':b[b['事件編號'].isin(ids)],'已定位異常來源':f[f['事件編號'].isin(ids)]}
+            eff=coating_efficiency(sub,stq,phases); q=coating_quality(stq,phases)
+            t=eff['Task2_整體效率'][['改善階段','實際已知試塗次數','平均試塗次數 (次/件)','總停機 (min)','平均停機 (min/件)','停機有效案件']]
+            table(typ+'｜試塗及停機改善前後',t,'實際試塗按已知逐次紀錄；停機不推估缺漏。')
+            for coat in MAIN_COATS:
+                t=q[(q['塗層']==coat)&(q['異常項目']=='全部處理項目')][['改善階段','總試塗次數','相關試塗次數','相關NG次數','相關OK次數','相關NG率 (%)']]
+                table(typ+'｜'+coat+' 品質改善',t,'相關NG指整次NG，非該塗層獨立檢驗NG；含改善處理目的。')
+            if include_monthly:
+                for scope in ([MONTHLY_SCOPE_ALL,*MAIN_COATS] if month_layers else [MONTHLY_SCOPE_ALL]):
+                    monthly(typ+'｜'+scope+' 月別試塗與停機',eff['Task2_月別試塗與停機'],scope)
+            pp=pareto_tables(stq,phases)
+            for coat in MAIN_COATS:
+                for ph in phases:
+                    h=pp[(pp['塗層']==coat)&(pp['改善階段']==ph)&(pp['計數方式']=='相關試塗次數')]
+                    if mode==COMBINED_MODES[1]:
+                        fb=stq['已定位異常來源']; keep=fb[~fb['層別判定'].isin([IMPROVEMENT_RULE,FINAL_REASON_RULE,OK_ADJUST_RULE])]
+                        pp2=pareto_tables({**stq,'已定位異常來源':keep},phases)
+                        h=pp2[(pp2['塗層']==coat)&(pp2['改善階段']==ph)&(pp2['計數方式']=='相關試塗次數')]
+                    pareto(typ+'｜'+coat+'｜'+ph+' 試塗 Pareto',h)
+                    if len(h)>10: table(typ+'｜'+coat+'｜'+ph+' 異常明細',h[['異常項目','次數','占比 (%)','累積占比 (%)']],'圖上其他類別於本表完整拆列。')
+        codes=tq.get('色號逐次比較',pd.DataFrame())
+        if not codes.empty:
+            for coat in ['面漆 Topcoat','正面底漆 Front primer']:
+                h=codes[(codes['塗層']==coat)&(codes['異常項目']=='全部異常')][['塗料代碼',*phases,'差值 (百分點)']]
+                table('各面漆色號改善前後異常統計表' if coat=='面漆 Topcoat' else '各底漆色號改善前後異常統計表',h,'全部訂單；各色號相關試塗次數／已知試塗次數，非生產品質不良率。')
+    if prod is not None:
+        rows=combined_occurrences(tq,prod,phases,windows,mode)
+        p=combined_pareto(rows[rows['問題類別'].eq(P_QUALITY)])
+        for coat in MAIN_COATS+['層別未確認']:
+            h=p[p['塗層'].eq(coat)]
+            if h.empty: continue
+            overview=h.groupby('改善階段')[['試塗次數','生產次數','次數']].sum().reindex(phases,fill_value=0).reset_index().rename(columns={'次數':'合計項次'})
+            table(coat+'｜試塗＋生產異常統計',overview,'同一試塗／備註同異常只計1項次；生產備註明示試塗排除。')
+            for ph in phases:
+                pareto(coat+'｜'+ph+' 綜合 Pareto',h[h['改善階段'].eq(ph)],True)
+            wide=h.pivot(index='異常項目',columns='改善階段',values='次數').reindex(columns=phases).fillna(0).astype(int).reset_index()
+            table(coat+'｜綜合異常項次比較',wide,'各期間生產量與紀錄覆蓋不同，項次差異不等於實際不良率差異。')
+        supply=combined_pareto(rows[rows['問題類別'].eq(P_SUPPLY)])
+        if not supply.empty:
+            table('塗料／供料問題（與品質異常分列）',supply[['塗層','改善階段','異常項目','試塗次數','生產次數','次數']],'油漆不足／結塊等獨立列示。')
+    sl=slide('結論與後續核對')
+    txt(sl,.65,1.25,11.9,1.05,'• 依面漆／底漆分別檢視異常項次與主要 Pareto 項目。\n• 試塗相關處理項目包含改善目的時，不代表每次均NG。',19)
+    txt(sl,.65,2.7,11.9,1.3,'• 關聯停機為案件整筆時間，各塗層可能重疊。\n• 生產備註缺乏完整生產量與唯一鋼捲識別，不能據此計算生產不良率或保證跨檔完全去重。',19)
+    txt(sl,.65,4.4,11.9,1.0,'• 優先核對主要異常及未確認塗層，並追蹤改善措施後的實際生產結果。',19)
+    stream=io.BytesIO(); prs.save(stream); return stream.getvalue()
+
+def report_view(st,g,tq,phases,windows,prod):
+    st.header('Task 4｜分析報告輸出')
+    st.caption('依目前改善期間，自動包含一般訂單、多PASS訂單、面漆／底漆及已上傳的生產備註；不必逐一開啟其他Task。')
+    if g.empty and prod is None: st.warning('選定期間內無試塗或生產資料。'); return
+    if prod is None: st.info('未上傳生產備註，PPT僅包含試塗分析。')
+    include_monthly=st.checkbox('包含月別試塗次數與停機時間圖',True,key='report_month')
+    month_layers=st.checkbox('另附面漆／底漆分層月別圖',False,key='report_month_layers',disabled=not include_monthly)
+    mode=st.radio('Pareto試塗計數方式',COMBINED_MODES,horizontal=True,key='report_mode')
+    sig=hashlib.sha256((APP_VERSION+str(windows)+str(include_monthly)+str(month_layers)+mode+g.to_json(date_format='iso',force_ascii=False)+tq['已定位異常來源'].to_json(date_format='iso',force_ascii=False)+(prod.to_json(date_format='iso',force_ascii=False) if prod is not None else '')).encode()).hexdigest()
+    if st.button('產生 PPT 改善成效簡報',type='primary'):
+        try:
+            with st.spinner('建立可編輯PowerPoint簡報…'):
+                data=pvf_ppt_report(g,tq,phases,windows,prod,include_monthly,month_layers,mode)
+                st.session_state['pvf_ppt_export']=(sig,data)
+        except ImportError as ex: st.error('無法建立PPT：請於 requirements.txt 加入 python-pptx。'+str(ex))
+        except Exception as ex: st.error('PPT產生失敗：'+str(ex))
+    old=st.session_state.get('pvf_ppt_export')
+    if old and old[0]==sig:
+        st.download_button('下載 PPT 簡報',old[1],'43CP_PVF_改善成效.pptx',mime='application/vnd.openxmlformats-officedocument.presentationml.presentation',type='primary')
+
+
 def main():
     import streamlit as st
     import plotly.graph_objects as go
@@ -3205,7 +3386,7 @@ def main():
     st.markdown("<style>[data-testid='stMainBlockContainer'], .main .block-container {max-width: 100%; padding-left: 2rem; padding-right: 2rem;}</style>", unsafe_allow_html=True)
     st.title('43CP PVF｜試塗與生產品質改善分析')
     st.caption(f'{APP_VERSION}｜分析範圍：43CP PVF 試塗與生產備註；可獨立或合併分析兩種來源。')
-    pages=['Task 1｜資料整理與確認','Task 2｜試塗效率改善分析','Task 3｜塗層品質改善分析']
+    pages=['Task 1｜資料整理與確認','Task 2｜試塗效率改善分析','Task 3｜塗層品質改善分析','Task 4｜分析報告輸出']
     page=st.radio('功能導覽',pages,index=0,horizontal=True,key='task1_nav',label_visibility='collapsed')
     st.divider()
     with st.sidebar:
@@ -3434,9 +3615,10 @@ def main():
     ed=ed[~ed['面漆代碼'].fillna('').str.contains(r'(?<![A-Z0-9])TSBGPC8NQ(?![A-Z0-9])',regex=True,case=False)].copy()
     if ed.empty: st.warning('無納入分析的PVF紀錄。'); return
     lo,hi=ed[DATE].min().date(),ed[DATE].max().date()
-    combined=page==pages[2] and source=='試塗＋生產綜合'
+    report=page==pages[3]
+    combined=report or (page==pages[2] and source=='試塗＋生產綜合')
     prod_audit=prod_faults=None
-    if combined:
+    if combined and production_upload is not None:
         @st.cache_data(show_spinner=False)
         def combined_prod_load(raw,version):
             sheet,d=read_production_notes(raw); a,h=production_notes_extract(d); return sheet,a,h
@@ -3494,6 +3676,8 @@ def main():
     elif page==pages[2]:
         if combined: combined_view(st,go,tq,prod_faults,prod_audit,phases,windows)
         else: task3_view(st,go,tq,phases,coating_quality(tq,phases))
+    elif page==pages[3]:
+        report_view(st,g,tq,phases,windows,prod_faults)
 
 
 if __name__=='__main__': main()
