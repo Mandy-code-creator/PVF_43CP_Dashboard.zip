@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V26.0'
+APP_VERSION='Task1–4 V27.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2426,12 +2426,12 @@ def monthly_downtime_fig(go,monthly,phases,scope,order_type,metric=DOWNTIME_TOTA
             subtitles.append(f'{phase} 加權平均 {avg:.2f} min/次（N={n}次）')
         else:
             total_minutes=float(values.sum()); avg=float(values.mean())
-            subtitles.append(f'{phase} 月均 {avg:.2f} min（合計 {total_minutes:.2f} min）')
+            subtitles.append(f'{phase} 月均 {avg:.2f} min（合計 {total_minutes:.0f} min）')
         unit='min/次' if per_trial else 'min'
         fig.add_bar(x=valid['x'],y=values,name=phase,marker_color=color,width=.68,
-                    text=[f'{v:.2f}' for v in values],textposition='outside',cliponaxis=False,
+                    text=[f'{v:.2f}' if per_trial else f'{v:.0f}' for v in values],textposition='outside',cliponaxis=False,
                     customdata=valid[['月份','改善階段','停機有效案件數','停機缺漏案件數','可配對實際試塗次數']].to_numpy(),
-                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>停機：%{y:.2f} '+unit+
+                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>停機：'+('%{y:.2f}' if per_trial else '%{y:.0f}')+' '+unit+
                     '<br>有效停機案件：%{customdata[2]}<br>停機缺漏案件：%{customdata[3]}<br>可配對試塗次數：%{customdata[4]}<extra></extra>')
         fig.add_shape(type='line',x0=float(h['x'].min())-.43,x1=float(h['x'].max())+.43,
                       y0=avg,y1=avg,line=dict(color=color,dash='dash',width=1.5),layer='above')
@@ -2446,7 +2446,7 @@ def monthly_downtime_fig(go,monthly,phases,scope,order_type,metric=DOWNTIME_TOTA
                       margin=dict(t=100,b=105,l=65,r=28),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
     fig.update_xaxes(tickmode='array',tickvals=data['x'].tolist(),ticktext=labels,tickangle=-45,
                      range=[-.6,len(data)-.4],title='紀錄月份（非等時間距；缺漏不補0）',automargin=True)
-    fig.update_yaxes(title='min/次' if per_trial else 'min',range=[0,max(2,ymax*1.25)],rangemode='tozero')
+    fig.update_yaxes(title='min/次' if per_trial else 'min',range=[0,max(2,ymax*1.25)],rangemode='tozero',tickformat='.2f' if per_trial else '.0f')
     return fig
 
 def monthly_combined_data(counts,downtime,phases):
@@ -2514,7 +2514,7 @@ def monthly_combined_fig(go,combined,phases,scope,order_type,metric=DOWNTIME_TOT
         fig.add_bar(x=valid['x']+shift,y=valid[metric],yaxis='y2',name=time_name,
                     marker_color=time_color,width=width,
                     customdata=valid[['月份','改善階段','停機有效案件數','停機缺漏案件數','可配對實際試塗次數']].to_numpy(),
-                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>'+time_name+'：%{y:.2f} '+unit+
+                    hovertemplate='%{customdata[0]}｜%{customdata[1]}<br>'+time_name+'：'+('%{y:.2f}' if per_trial else '%{y:.0f}')+' '+unit+
                     '<br>已知停機紀錄：%{customdata[2]}<br>缺漏停機紀錄：%{customdata[3]}<br>可配對試塗：%{customdata[4]}次<extra></extra>')
         # Explicit labels prevent adjacent columns with similar normalized
         # heights from having labels at exactly the same position.
@@ -2525,7 +2525,7 @@ def monthly_combined_fig(go,combined,phases,scope,order_type,metric=DOWNTIME_TOT
             close=abs(ratio-count_ratio)<.10
             yshift=26 if close else 12
             if dense: yshift+=5
-            fig.add_annotation(x=float(r['x'])+shift,y=y,xref='x',yref='y2',text=f'{y:.2f}',showarrow=False,
+            fig.add_annotation(x=float(r['x'])+shift,y=y,xref='x',yref='y2',text=f'{y:.2f}' if per_trial else f'{y:.0f}',showarrow=False,
                                yshift=yshift,textangle=-40 if dense else 0,font=dict(color='#a56d22',size=10 if dense else 11))
     labels=[v[2:].replace('-','/') for v in data['月份']]
     for i,row in data.iterrows():
@@ -2539,7 +2539,7 @@ def monthly_combined_fig(go,combined,phases,scope,order_type,metric=DOWNTIME_TOT
                                  dtick=max(1,int(np.ceil(count_max/10))),showgrid=True,gridcolor='#e8ebef',automargin=True,
                                  tickfont=dict(color=count_color)),
                       yaxis2=dict(title=dict(text=time_name+'（'+unit+'）',font=dict(color=time_color)),overlaying='y',side='right',range=[0,time_max],
-                                  showgrid=False,zeroline=False,automargin=True,tickfont=dict(color=time_color)))
+                                  showgrid=False,zeroline=False,automargin=True,tickformat='.2f' if per_trial else '.0f',tickfont=dict(color=time_color)))
     fig.update_xaxes(tickmode='array',tickvals=data['x'].tolist(),ticktext=labels,tickangle=-45,
                      range=[-.6,len(data)-.4],title='紀錄月份（非等時間距；缺漏不補0）',automargin=True)
     return fig
