@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V25.0'
+APP_VERSION='Task1–4 V26.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2260,7 +2260,7 @@ def task3_layer_charts(raw,phases,label):
 
 # Task 2/3 use the SAME standardized trial/issue fact tables as Task 1.
 MAIN_COATS=['面漆 Topcoat','底漆 Primer coat']
-EFF_NOTE='關聯試塗包含為該層處理而執行的NG及OK試塗；雙層同次可分別計入，不可相加當作整體試塗次數。平均相關試塗次數＝相關試塗次數／已知次數案件數；再試次數只計第2次起的相關試塗。關聯停機為具有該層處理項目之案件的整筆有效停機時間，不是該塗層獨占時間；雙層案件時間可能重疊，不可相加。'
+EFF_NOTE='關聯試塗包含為該層處理而執行的NG及OK試塗；雙層同次可分別計入，不可相加當作整體試塗次數。每次關聯平均停機＝具該層關聯試塗且停機及完整試塗次數均有效之案件的停機分鐘合計 ÷ 該等案件全部實際試塗次數（min/次）。非逐次實測或塗層獨占時間；兩層關聯範圍可能重疊，不可相加。'
 QUALITY_NOTE='相關NG、相關OK是整次試塗結果，並非各層獨立NG或OK檢驗結果。異常相關試塗率分母為同階段全部已知試塗次數；同層同次同問題去重。首次相關NG率分母為首次結果已知的試塗案件。多項問題可同次發生，分類次數不可相加當作試塗總數。'
 
 MONTHLY_SCOPE_ALL='全部實際試塗'
@@ -2339,7 +2339,26 @@ def monthly_trial_fig(go,monthly,phases,scope,order_type):
 
 DOWNTIME_TOTAL='月別總停機時間 (min)'
 DOWNTIME_PER_TRIAL='每次試塗平均停機時間 (min/次)'
-MONTHLY_DOWNTIME_NOTE='總停機：依案件生產日期歸入月份，彙總有效整筆停機分鐘，每案件在同一範圍只計一次。面漆／底漆為有該層相關試塗的案件整筆停機，非各塗層獨占時間；雙層可能重疊，不可相加。部分時間缺漏僅彙總已知值；全部缺漏不以0代替。有已知試塗且無該層已定位相關案件時，該層關聯總停機顯示0。總停機平均線為有效月份月均；每次平均＝同時具有效停機及已知實際試塗筆數的案件總停機÷該等案件全部實際試塗次數，停機平均線為階段加權平均；非逐次實測或塗層獨占時間。'
+MONTHLY_DOWNTIME_NOTE='總停機：依案件生產日期歸入月份，彙總有效整筆停機分鐘，每案件在同一範圍只計一次。面漆／底漆為有該層相關試塗的案件整筆停機，非各塗層獨占時間；雙層可能重疊，不可相加。部分時間缺漏僅彙總已知值；全部缺漏不以0代替。有已知試塗且無該層已定位相關案件時，該層關聯總停機顯示0。總停機平均線為有效月份月均；每次平均＝同時具有效停機及完整已知試塗次數的案件總停機÷該等案件全部實際試塗次數，停機平均線為階段加權平均；非逐次實測或塗層獨占時間。'
+
+def matched_downtime_rows(e,b):
+    """One stop record per source group. Pair only complete actual trial counts;
+    aggregate duration cannot be split by coat or by individual attempt."""
+    e=e.drop_duplicates('事件編號').copy()
+    e['_minutes']=pd.to_numeric(e[MIN],errors='coerce')
+    e.loc[~np.isfinite(e['_minutes'])|e['_minutes'].lt(0),'_minutes']=np.nan
+    count=b.drop_duplicates(TRIAL_KEY).groupby('事件編號').size()
+    e['_known_trials']=e['事件編號'].map(count).fillna(0).astype(int)
+    declared=pd.to_numeric(e['試塗次數'],errors='coerce')
+    e['_pair_complete']=declared.gt(0)&declared.eq(e['_known_trials'])
+    return e
+
+def paired_stop_totals(e):
+    timed=e[e['_minutes'].notna()]
+    paired=timed[timed['_pair_complete']]
+    n=int(paired['_known_trials'].sum())
+    mins=float(paired['_minutes'].sum()) if n else np.nan
+    return timed,paired,n,mins,mins/n if n else np.nan
 
 def monthly_downtime(g,tq,phases):
     """Use event-level recorded downtime exactly once per selected scope.
@@ -2351,27 +2370,21 @@ def monthly_downtime(g,tq,phases):
     e=e[e['改善階段'].isin(phases)&e[DATE].notna()].copy()
     if e.empty: return pd.DataFrame(columns=cols)
     e['月份']=pd.to_datetime(e[DATE]).dt.to_period('M').astype(str)
-    e['_minutes']=pd.to_numeric(e[MIN],errors='coerce')
-    e.loc[~np.isfinite(e['_minutes'])|e['_minutes'].lt(0),'_minutes']=np.nan
     b=tq['逐次異常明細'].drop_duplicates(TRIAL_KEY)
     b=b[b['事件編號'].isin(e['事件編號'])]
-    count=b.groupby('事件編號').size()
-    e['_known_trials']=e['事件編號'].map(count).fillna(0).astype(int)
+    e=matched_downtime_rows(e,b)
     f=tq['已定位異常來源']
     ids={label:set(f[f['異常塗層'].isin(TRIAL_LAYERS[label])]['事件編號']) for label in MAIN_COATS}
     rows=[]
     for (phase,month),em in e.groupby(['改善階段','月份'],sort=False):
         for scope in [MONTHLY_SCOPE_ALL,*MAIN_COATS]:
             h=em if scope==MONTHLY_SCOPE_ALL else em[em['事件編號'].isin(ids[scope])]
-            timed=h[h['_minutes'].notna()]
-            paired=timed[timed['_known_trials'].gt(0)]
-            known_trials=int(paired['_known_trials'].sum())
+            timed,paired,known_trials,paired_time,avg=paired_stop_totals(h)
             total=float(timed['_minutes'].sum()) if len(timed) else (0. if h.empty and em['_known_trials'].sum()>0 else np.nan)
-            paired_time=float(paired['_minutes'].sum()) if known_trials else np.nan
             rows.append({'範圍':scope,'改善階段':phase,'月份':month,'相關案件數':len(h),
                          '停機有效案件數':len(timed),'停機缺漏案件數':len(h)-len(timed),
                          DOWNTIME_TOTAL:total,'可配對停機分鐘':paired_time,'可配對實際試塗次數':known_trials,
-                         DOWNTIME_PER_TRIAL:paired_time/known_trials if known_trials else np.nan})
+                         DOWNTIME_PER_TRIAL:avg})
     return pd.DataFrame(rows,columns=cols).sort_values(['範圍','月份','改善階段'],kind='stable').reset_index(drop=True)
 
 def monthly_downtime_summary(monthly,phases):
@@ -2540,24 +2553,26 @@ def coating_efficiency(g,tq,phases):
         affected=e[e['事件編號'].isin(hits['事件編號'])]
         known=int(e['試塗次數'].notna().sum()); n=len(b)
         k=len(hits); retry=int(hits['試塗序次'].gt(1).sum())
-        valid_time=pd.to_numeric(affected[MIN],errors='coerce').dropna()
+        timed,paired,npaired,mpaired,avg=paired_stop_totals(matched_downtime_rows(affected,b))
+        valid_time=timed['_minutes']
         return {'已知試塗次數案件':known,'已知總試塗次數':n,'相關案件數':len(affected),
                 '相關試塗次數':k,'相關再試次數':retry,
                 '相關試塗率 (%)':100*k/n if n else np.nan,
-                '平均相關試塗次數 (次/件)':k/known if known else np.nan,
-                '受影響案件平均相關試塗次數':k/len(affected) if len(affected) else np.nan,
                 '相關NG次數':int(hits['試塗結果'].eq('NG').sum()),'相關OK次數':int(hits['試塗結果'].eq('OK').sum()),
                 '停機有效相關案件':len(valid_time),
                 '關聯總停機 (min)':valid_time.sum() if len(valid_time) else np.nan,
-                '關聯平均停機 (min/件)':valid_time.mean(),
-                '關聯最長停機 (min)':valid_time.max()}
+                '可配對實際試塗次數':npaired,'可配對關聯停機 (min)':mpaired,
+                '關聯平均停機 (min/次)':avg,
+                '最長關聯整筆停機 (min)':valid_time.max()}
     for phase in phases:
         b=base[base['改善階段'].eq(phase)]; e=g[g['改善階段'].eq(phase)]
-        t=pd.to_numeric(e[MIN],errors='coerce').dropna()
+        timed,paired,npaired,mpaired,avg=paired_stop_totals(matched_downtime_rows(e,b))
+        t=timed['_minutes']
         known=e['試塗次數'].dropna()
         overall.append({'改善階段':phase,'案件數':len(e),'已知次數案件':len(known),'實際已知試塗次數':len(b),
-                        '平均試塗次數 (次/件)':known.mean(),'停機有效案件':len(t),'總停機 (min)':t.sum() if len(t) else np.nan,
-                        '平均停機 (min/件)':t.mean(),'最長停機 (min)':t.max()})
+                        '停機有效案件':len(t),'總停機 (min)':t.sum() if len(t) else np.nan,
+                        '可配對實際試塗次數':npaired,'可配對停機 (min)':mpaired,
+                        '平均停機 (min/次)':avg,'最長整筆停機 (min)':t.max()})
         for label in MAIN_COATS:
             f=faults[faults['異常塗層'].isin(TRIAL_LAYERS[label]) & faults['改善階段'].eq(phase)]
             rows.append({'塗層':label,'改善階段':phase,**summarize(b,e,f)})
@@ -2568,7 +2583,7 @@ def coating_efficiency(g,tq,phases):
     frame=pd.DataFrame(rows); compare=[]
     for label,h in frame.groupby('塗層',sort=False):
         by=h.set_index('改善階段')
-        for metric in ('平均相關試塗次數 (次/件)','相關試塗率 (%)','關聯平均停機 (min/件)','關聯最長停機 (min)'):
+        for metric in ('相關試塗次數','相關試塗率 (%)','關聯平均停機 (min/次)','最長關聯整筆停機 (min)'):
             a=by.loc[phases[0],metric]; z=by.loc[phases[-1],metric]
             compare.append({'塗層':label,'指標':metric,phases[0]:a,phases[-1]:z,'改善幅度 (%)':100*(a-z)/a if pd.notna(a) and pd.notna(z) and a>0 else np.nan})
     monthly_counts=monthly_trial_counts(tq,phases)
@@ -2771,11 +2786,11 @@ def task2_view(st,go,g,tq,phases,eff):
     label=st.radio('塗層',MAIN_COATS,horizontal=True,key='task2_coat')
     q=eff['Task2_塗層效率']; q=q[q['塗層'].eq(label)].copy()
     st.subheader(label+'｜改善前後實際試塗負荷')
-    cols=['改善階段','已知總試塗次數','相關案件數','相關試塗次數','相關再試次數','相關試塗率 (%)','平均相關試塗次數 (次/件)']
+    cols=['改善階段','已知總試塗次數','相關試塗次數','相關再試次數','相關試塗率 (%)']
     st.dataframe(q[cols].round(2),hide_index=True,use_container_width=True)
     c1,c2=st.columns(2)
     with c1: phase_metric_chart(st,go,q,phases,'相關試塗率 (%)','異常相關試塗率','t2_rate',True)
-    with c2: phase_metric_chart(st,go,q,phases,'平均相關試塗次數 (次/件)','平均相關試塗次數','t2_avg')
+    with c2: phase_metric_chart(st,go,q,phases,'相關試塗次數','相關試塗次數（次）','t2_avg')
     st.subheader('月別實際試塗次數與停機時間')
     c1,c2=st.columns(2)
     scope=c1.radio('月別統計範圍',[MONTHLY_SCOPE_ALL,*MAIN_COATS],horizontal=True,key='t2_month_scope')
@@ -2802,8 +2817,8 @@ def task2_view(st,go,g,tq,phases,eff):
         with st.expander('月別試塗次數與停機明細'):
             st.dataframe(combined[combined['範圍'].eq(scope)].drop(columns='範圍').round(2),hide_index=True,use_container_width=True)
     st.subheader(label+'｜關聯停機時間')
-    st.dataframe(q[['改善階段','相關案件數','停機有效相關案件','關聯總停機 (min)','關聯平均停機 (min/件)','關聯最長停機 (min)']].round(2),hide_index=True,use_container_width=True)
-    phase_metric_chart(st,go,q,phases,'關聯平均停機 (min/件)','每件關聯平均停機時間','t2_downtime')
+    st.dataframe(q[['改善階段','關聯總停機 (min)','可配對關聯停機 (min)','可配對實際試塗次數','關聯平均停機 (min/次)']].round(2),hide_index=True,use_container_width=True)
+    phase_metric_chart(st,go,q,phases,'關聯平均停機 (min/次)','每次關聯平均停機時間','t2_downtime')
     st.caption(EFF_NOTE)
     with st.expander('改善幅度（前期與末期）'):
         change=eff['Task2_改善幅度']; st.dataframe(change[change['塗層'].eq(label)].drop(columns='塗層').round(2),hide_index=True,use_container_width=True)
@@ -2812,8 +2827,8 @@ def task2_view(st,go,g,tq,phases,eff):
         overall=eff['Task2_整體效率']
         st.dataframe(overall.round(2),hide_index=True,use_container_width=True)
         c1,c2=st.columns(2)
-        with c1: phase_metric_chart(st,go,overall,phases,'平均試塗次數 (次/件)','平均試塗次數（次/件）','overall_trials')
-        with c2: phase_metric_chart(st,go,overall,phases,'平均停機 (min/件)','平均停機（min/件）','overall_downtime')
+        with c1: phase_metric_chart(st,go,overall,phases,'實際已知試塗次數','實際試塗次數（次）','overall_trials')
+        with c2: phase_metric_chart(st,go,overall,phases,'平均停機 (min/次)','每次平均停機（min/次）','overall_downtime')
     st.download_button('下載 Task 2 Excel',excel_bytes(eff),'43CP_PVF_Task2_效率分析.xlsx')
 
 def task3_view(st,go,tq,phases,quality):
@@ -3351,7 +3366,7 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
         eff=coating_efficiency(sub,stq,phases); q=coating_quality(stq,phases)
         results[typ]=(sub,stq,eff,q)
         over=eff['Task2_整體效率']
-        for label,col in [('平均試塗 (次/件)','平均試塗次數 (次/件)'),('平均停機 (min/件)','平均停機 (min/件)')]:
+        for label,col in [('實際試塗 (次)','實際已知試塗次數'),('平均停機 (min/次)','平均停機 (min/次)')]:
             a,bv=get(over,col)[0],get(over,col)[-1]
             key_summary.append({'訂單／指標':typ+'｜'+label,phases[0]:num(a),phases[-1]:num(bv),'首末差值':delta(a,bv),'相對變化':rel(a,bv)})
         for coat in MAIN_COATS:
@@ -3361,20 +3376,25 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
     table('改善成效總覽｜首末階段直接比較',pd.DataFrame(key_summary),'差值＝後－前；負值表示指標下降。NG率為試塗相關NG率；前值0不計相對變化。',nrows=8)
     for typ,(sub,stq,eff,q) in results.items():
         over=eff['Task2_整體效率']
-        m=[('已知實際試塗 (次)','實際已知試塗次數',False),('平均試塗 (次/件)','平均試塗次數 (次/件)',False),
-           ('有效停機紀錄 (件)','停機有效案件',False),('總停機 (min)','總停機 (min)',False),('平均停機 (min/件)','平均停機 (min/件)',False)]
+        m=[('已知實際試塗 (次)','實際已知試塗次數',False),('配對實際試塗 (次)','可配對實際試塗次數',False),
+           ('配對停機 (min)','可配對停機 (min)',False),('總停機 (min)','總停機 (min)',False),('平均停機 (min/次)','平均停機 (min/次)',False)]
         table(typ+'｜試塗效率改善前後',diff_table(over,m),'次數與停機各依有效紀錄；期間長短不同，總數不等於不良率。')
         # For an overall view use the very same phase-metric chart factory as Task 2.
         chart_pair(typ+'｜試塗與停機變化',[
-            phase_metric_fig(go,over,phases,'平均試塗次數 (次/件)','平均試塗次數（次/件）'),
-            phase_metric_fig(go,over,phases,'平均停機 (min/件)','平均停機（min/件）')],
-            '平均值只納入有效紀錄；非每次實測停機。',
-            trend_text(over,'平均試塗次數 (次/件)','平均試塗','次/件')+'；'+trend_text(over,'平均停機 (min/件)','平均停機','min/件'))
+            phase_metric_fig(go,over,phases,'實際已知試塗次數','實際試塗次數（次）'),
+            phase_metric_fig(go,over,phases,'平均停機 (min/次)','每次平均停機（min/次）')],
+            '每次平均停機＝配對有效停機分鐘÷配對完整實際試塗次數；非逐次實測。',
+            trend_text(over,'實際已知試塗次數','實際試塗','次')+'；'+trend_text(over,'平均停機 (min/次)','每次平均停機','min/次'))
         if include_monthly:
             for scope in ([MONTHLY_SCOPE_ALL,*MAIN_COATS] if month_layers else [MONTHLY_SCOPE_ALL]):
                 fig=monthly_combined_fig(go,eff['Task2_月別試塗與停機'],phases,scope,typ,DOWNTIME_TOTAL,False)
                 chart_slide(typ+'｜'+scope+' 月別趨勢',fig,
                     '藍柱試塗（左軸）；橙柱停機（右軸）；關聯塗層停機可能重疊，不可相加。')
+        layer_eff=eff['Task2_塗層效率']
+        chart_pair(typ+'｜面漆與底漆每次關聯平均停機',[
+            phase_metric_fig(go,layer_eff[layer_eff['塗層'].eq(coat)],phases,'關聯平均停機 (min/次)',coat+'｜每次關聯平均停機時間')
+            for coat in MAIN_COATS],
+            '完整配對停機分鐘÷相關案件全部實際試塗次數；兩層可能重疊，非各層獨占時間。')
         quality_rows=[]
         for coat in MAIN_COATS:
             t=q[(q['塗層']==coat)&(q['異常項目']=='全部處理項目')]
