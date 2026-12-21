@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–3 V20.0'
+APP_VERSION='Task1–3 V22.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2841,19 +2841,389 @@ def task3_view(st,go,tq,phases,quality):
         st.dataframe(codes.drop(columns='塗層').round(2),hide_index=True,use_container_width=True)
     st.download_button('下載 Task 3 Excel',excel_bytes({'Task3_塗層品質':quality,'Pareto統計':pareto,'異常改善比較':tq['異常逐次比較'],'同代碼比較':tq['色號逐次比較'],'逐次處理明細':compact_trial_view(tq['逐次異常明細']),'異常來源':tq['已定位異常來源'],'未定位異常':tq['未定位異常']}),'43CP_PVF_Task3_品質分析.xlsx')
 
+# Production note source: independent unit of analysis (one note / layer / issue).
+PROD_LAYERS=['面漆 Topcoat','底漆 Primer coat','層別未確認','其他製程']
+P_TOP,P_PRIMER,P_UNKNOWN,P_OTHER=PROD_LAYERS
+P_QUALITY='品質異常'; P_SUPPLY='塗料／供料問題'; P_PROCESS='製程／素材問題'
+P_RULES=[
+('膜厚不足',P_QUALITY,r'膜厚(?:(?!實測|漆盤)[^,;()]){0,9}?(?:不足(?!漆盤)|過低|偏低)|(?:不足|過低)膜厚'),
+('膜厚過高',P_QUALITY,r'膜厚.{0,9}?(?:過高|偏高|超上限|超過上限)|無法再降低膜厚'),
+('膜厚問題（方向未記錄）',P_QUALITY,r'膜厚問題'),
+('色差異常',P_QUALITY,r'色差.{0,16}?(?:過大|不符|超過|超標|超規|異常|NG)|偏色'),
+('光澤異常',P_QUALITY,r'光澤.{0,10}?(?:不足|過低|過高|超過|超標|不符|異常|NG)'),
+('髮絲紋',P_QUALITY,r'髮絲紋(?:路)?'),
+('表面樣態不佳',P_QUALITY,r'表面(?:品質)?(?:樣態|狀態|品質).{0,8}?(?:不佳|不良|不均|異常|與前批次不同|NG)|表面不良'),
+('游痕',P_QUALITY,r'[游遊]痕'),
+('水痕',P_QUALITY,r'水痕'),
+('龜裂／漆裂',P_QUALITY,r'龜裂|漆裂|塗膜裂'),
+('顆粒／粒狀',P_QUALITY,r'(?<!合金)顆粒|油漆粒狀|漆粒'),
+('片狀漆屑',P_QUALITY,r'片狀漆屑'),
+('污染',P_QUALITY,r'污染'),
+('浮色',P_QUALITY,r'浮色'),
+('塗裝輥痕',P_QUALITY,r'塗裝輥痕'),
+('MEK耐溶劑異常',P_QUALITY,r'MEK.{0,18}?(?:NG|試驗差|不符|不足|見底漆|脫漆)'),
+('鉛筆硬度不足',P_QUALITY,r'鉛筆硬度.{0,16}?(?:不足|NG|不符)'),
+('氣泡',P_QUALITY,r'氣泡|起泡'),
+('火山孔',P_QUALITY,r'火山孔|針孔'),
+('附著性異常',P_QUALITY,r'附著(?:性|力).{0,8}?(?:不佳|NG|不足|不良)|剝離'),
+('油漆不足',P_SUPPLY,r'油漆不足|塗料不足'),
+('油漆過期',P_SUPPLY,r'(?:油漆|舊批號|批號).{0,55}?過期|過期油漆'),
+('油漆結塊',P_SUPPLY,r'結塊'),
+('流動性不佳',P_SUPPLY,r'流動性不佳|流動性不足'),
+('黏度異常',P_SUPPLY,r'[黏粘]度.{0,10}?(?:異常|過高|過低|不足)'),
+('底漆問題（項目未記錄）',P_QUALITY,r'底漆(?:PNBP[A-Z0-9]{5})?因素'),
+('漆盤溢出',P_PROCESS,r'漆盤.{0,15}?溢出'),
+('塗向設定不符',P_PROCESS,r'塗向修改|順塗不符'),
+('素材／上製程夾痕',P_PROCESS,r'上製程缺陷.{0,25}?夾痕'),
+('合金粒印痕',P_PROCESS,r'合金粒印痕'),
+('板形異常',P_PROCESS,r'中央波狀|出口檢出邊波'),
+]
+P_CODE=re.compile(r'PNB[A-Z0-9]{6}(?![A-Z0-9])',re.I)
+P_LAYER_MARK=re.compile(r'背底漆|背面底漆|正面底漆|正底漆|面底漆|面底油漆|面底|底漆|PNBP[A-Z0-9]{5}|正面漆|面漆|PNBCE[A-Z0-9]{4}|背面|正面',re.I)
+P_TRIAL=re.compile(r'試塗(?:結果|第|[一二三四五六七八九十0-9]+次)|連續試塗|本次試塗|第[一二三四五六七八九十0-9]+次\(試塗')
+P_COLS=['備註編號','Excel列號','生產日期','塗層','異常項目','問題類別','紀錄範圍','處置','判定依據','塗料代碼','證據','原始備註']
+
+def read_production_notes(data):
+    with pd.ExcelFile(io.BytesIO(data)) as book:
+        candidates=[]
+        for sheet in book.sheet_names:
+            head=book.parse(sheet,nrows=0)
+            cols={norm(c).lower():c for c in head.columns}
+            if {'time','note'}.issubset(cols):
+                d=book.parse(sheet)
+                candidates.append((len(d),sheet,d[[cols['time'],cols['note']]].set_axis(['Time','Note'],axis=1)))
+        if not candidates: raise ValueError('找不到 Time、Note 欄位；請確認生產備註Excel格式。')
+        _,sheet,d=max(candidates,key=lambda x:x[0])
+    return sheet,d
+
+def production_layer(line,start,end,reason,note,codes):
+    # Explicit causal attribution outranks a general header or a surface location.
+    if reason in ['素材／上製程夾痕','合金粒印痕','板形異常']: return P_OTHER,'素材／上製程或板形紀錄'
+    masked=re.sub(r'(?:未見|無見|沒有露出|未露出)底漆','　　　',line)
+    near=masked[max(0,start-90):min(len(line),end+55)]
+    if reason in ['髮絲紋','表面樣態不佳'] and re.search(r'底漆[^,;。()]{0,24}造成',near):
+        return P_PRIMER,'備註明示底漆造成'
+    if reason in ['髮絲紋','表面樣態不佳'] and re.search(r'底漆請添加稀釋劑',note):
+        return P_PRIMER,'同筆備註指定底漆調整（處置關聯，非根因驗證）'
+    # Match a coat marker nearest BEFORE issue, confined to its clause where possible.
+    prev=masked[:start]; clause=re.split(r'[,;。]',prev)[-1]
+    markers=list(P_LAYER_MARK.finditer(clause))
+    if not markers:
+        # Back-side context carries forward in the same line for MEK / colour etc.
+        if reason in ['MEK耐溶劑異常','鉛筆硬度不足','油漆不足','油漆過期','漆盤溢出']:
+            markers=list(P_LAYER_MARK.finditer(prev))
+    # Some material names appear after the problem (油漆不足(PNBP...)).
+    tail=masked[end:end+30]
+    post=re.match(r'\s*\(?\s*(PNBP[A-Z0-9]{5}|PNBCE[A-Z0-9]{4})',tail,re.I)
+    if post: token=post.group(1).upper()
+    elif markers: token=markers[-1].group().upper()
+    else: token=''
+    if reason=='底漆問題（項目未記錄）': return P_PRIMER,'明示底漆因素，未註明缺陷項目'
+    if reason=='塗向設定不符' and ('正底漆' in line or 'PNBP' in line): return P_PRIMER,'同句正底漆塗向設定'
+    if reason=='污染' and (not token or token.startswith('PNBCE')): return P_UNKNOWN,'污染未明示塗層'
+    if reason in ['片狀漆屑','龜裂／漆裂'] and '側' in line and '正面' not in line: return P_UNKNOWN,'側牆／側面，未明示塗層'
+    if token.startswith('PNBP') or '底' in token: return P_PRIMER,'鄰近底漆名稱／代碼'
+    if token=='背面': return P_UNKNOWN,'僅記背面，未註明底漆或背面漆'
+    if token: return P_TOP,'鄰近正面／面漆名稱或代碼'
+    if reason=='污染': return P_UNKNOWN,'污染未明示塗層'
+    if reason in ['片狀漆屑','龜裂／漆裂'] and '側' in line and '正面' not in line:
+        return P_UNKNOWN,'側牆／側面，未明示塗層'
+    if reason=='顆粒／粒狀' and '面底油漆' in line: return P_PRIMER,'明示面底油漆'
+    top=any(c.startswith('PNBCE') for c in codes); primer=any(c.startswith('PNBP') for c in codes)
+    if top and not primer: return P_TOP,'同筆面漆代碼（推定）'
+    if primer and not top: return P_PRIMER,'同筆底漆代碼（推定）'
+    return P_UNKNOWN,'備註未明示塗層'
+
+def production_notes_extract(df):
+    out=[]; audit=[]
+    for i,r in df.reset_index(drop=True).iterrows():
+        date=parse_date(r['Time']); raw='' if pd.isna(r['Note']) else str(r['Note']); note=norm(raw)
+        if not note and pd.isna(date): continue
+        rid=f'P{i+2:06d}'; codes=list(dict.fromkeys(c.upper() for c in P_CODE.findall(note)))
+        hits=[]; skipped=[]
+        for line in re.split(r'\n+|。|;',note):
+            line=line.strip()
+            if not line: continue
+            scope='明示試塗' if P_TRIAL.search(line) else '生產備註'
+            # Trial conditions used to PRODUCE do not make a later observation trial-only.
+            if '試塗條件生產' in line: scope='生產備註'
+            if '與試塗合計' in line: scope='生產備註'
+            if '本次試塗' in note and '髮絲紋' in line and not re.search(r'生產時|生產後',line): scope='明示試塗'
+            if '底漆' in line and '因素' in line and re.search(r'因試塗[0-9一二三四五]+次',note): scope='明示試塗'
+            matches=[]
+            for reason,kind,pat in P_RULES:
+                for m in re.finditer(pat,line,re.I): matches.append((reason,kind,m.start(),m.end()))
+            # Actual MEK result below the stated standard, including variants of 量測.
+            for m in re.finditer(r'MEK標準\s*(\d+)下.{0,18}?實際[^0-9]{0,8}(\d+)下',line,re.I):
+                if int(m[2])<int(m[1]): matches.append(('MEK耐溶劑異常',P_QUALITY,m.start(),m.end()))
+            for reason,kind,start,end in matches:
+                # Explicit OK alone is a passing inspection, not a defect occurrence.
+                if re.match(r'\s*OK\b',line[end:],re.I) and not re.search(r'出現|明顯|不佳|不均|輕微|有手感',line[max(0,start-20):end]):
+                    skipped.append(reason+'：OK'); continue
+                if reason=='浮色' and re.search(r'57B373P10',line) and 'PNBCE' not in line:
+                    skipped.append('非PVF色號浮色'); continue
+                # A specifically named surface symptom supersedes generic surface wording in the same line.
+                if reason=='表面樣態不佳' and any(k in line for k in ['髮絲紋','游痕','龜裂','漆裂','水痕','油漆粒狀']): continue
+                layer,basis=production_layer(line,start,end,reason,note,codes)
+                if reason=='膜厚過高' and '面底漆膜厚實測' in line: layer,basis=P_PRIMER,'實測底漆膜厚與無法再降低膜厚'
+                if reason=='膜厚過高' and '生產膜厚' in line: scope='生產備註'
+                # Mere process reference to a trial must not change a production observation.
+                if reason=='板形異常' and '入口素材' in line: layer=P_OTHER
+                disposition='未記錄'
+                if re.search(r'退料|退塗|不投產|暫緩投產|暫不投產',line): disposition='退料／退塗／暫緩'
+                elif re.search(r'暫留|待判|品質疑慮',line): disposition='暫留／待判'
+                elif re.search(r'同意|一級放行|確認OK|可生產|可繼續投產',line,re.I): disposition='允收／放行'
+                hits.append(dict(zip(P_COLS,[rid,i+2,date,layer,reason,kind,scope,disposition,basis,' / '.join(codes),line,raw])))
+        # Evidence in the same note can resolve repeated symptom mentions.
+        for h in hits:
+            if h['塗層']!=P_UNKNOWN or '背面' in h['判定依據'] or '側牆' in h['判定依據']: continue
+            known={x['塗層'] for x in hits if x['異常項目']==h['異常項目'] and x['塗層'] in [P_TOP,P_PRIMER]}
+            if len(known)==1: h['塗層']=next(iter(known)); h['判定依據']='同筆重複異常之明確塗層'
+        # Repeated inferred topcoat in a note with explicit causal primer is the same defect, not a second.
+        for h in hits:
+            explicit=[x for x in hits if x['異常項目']==h['異常項目'] and '明示底漆造成' in x['判定依據']]
+            if explicit and h['塗層']==P_TOP and '明示' not in h['判定依據']:
+                h['塗層']=P_PRIMER; h['判定依據']='同筆備註明示底漆造成'
+        uniq={}
+        for h in hits:
+            k=(h['塗層'],h['異常項目'])
+            if k not in uniq or (uniq[k]['紀錄範圍']=='明示試塗' and h['紀錄範圍']=='生產備註'):
+                uniq[k]=h
+        # If specific thickness issue and generic thickness appear, keep only the specific one on same layer.
+        for k in list(uniq):
+            if k[1]=='膜厚問題（方向未記錄）' and any((k[0],a) in uniq for a in ['膜厚不足','膜厚過高']): del uniq[k]
+        out.extend(uniq.values())
+        audit.append({'備註編號':rid,'Excel列號':i+2,'生產日期':date,'塗料代碼':' / '.join(codes),'異常摘要':'；'.join(h['塗層']+'｜'+h['異常項目'] for h in uniq.values()),'核對狀態':'已擷取' if uniq else '未辨識異常／請核對','排除／確認說明':'；'.join(dict.fromkeys(skipped)),'原始備註':raw})
+    ad=pd.DataFrame(audit,columns=['備註編號','Excel列號','生產日期','塗料代碼','異常摘要','核對狀態','排除／確認說明','原始備註'])
+    ad['疑似重複']=ad.duplicated(['生產日期','原始備註'],keep=False)
+    return ad,pd.DataFrame(out,columns=P_COLS)
+
+def production_pareto(data,phases):
+    out=[]; cols=['塗層','改善階段','異常項目','次數','占比 (%)','累積占比 (%)']
+    for (layer,phase),h in data.groupby(['塗層','改善階段']):
+        t=h.drop_duplicates(['備註編號','塗層','異常項目']).groupby('異常項目').size().rename('次數').reset_index().sort_values(['次數','異常項目'],ascending=[False,True])
+        if t.empty: continue
+        total=t['次數'].sum(); t['占比 (%)']=100*t['次數']/total; t['累積占比 (%)']=100*t['次數'].cumsum()/total; t['塗層']=layer; t['改善階段']=phase
+        out.append(t[cols])
+    return pd.concat(out,ignore_index=True) if out else pd.DataFrame(columns=cols)
+
+def production_view(st,go,upload,task1,fileid):
+    @st.cache_data(show_spinner=False)
+    def load_prod(raw,version):
+        sheet,d=read_production_notes(raw); a,h=production_notes_extract(d); return sheet,a,h
+    try: sheet,a,h=load_prod(upload.getvalue(),APP_VERSION)
+    except Exception as ex: st.error(f'生產備註讀取失敗：{ex}'); return
+    st.sidebar.caption('生產備註工作表：'+sheet+'｜專用PVF資料')
+    st.caption('資料來源：Production note（Time、Note）。視為43CP PVF專用來源，每列為一筆備註；無訂單／鋼捲唯一識別及生產量。自動分類請於Task 1核對。')
+    if task1:
+        st.header('Task 1｜生產備註核對')
+        st.caption('同筆同塗層同異常只保留一次；不同異常分列。請核對原始備註與判定依據，層別不明不強制歸類。')
+        st.dataframe(a.drop(columns=['疑似重複']),hide_index=True,use_container_width=True)
+        st.subheader('異常分類明細')
+        st.dataframe(h.drop(columns=['原始備註']),hide_index=True,use_container_width=True)
+        if a['疑似重複'].any(): st.warning('存在日期及內容完全相同的備註；仍保留各列，請確認是否重複輸入。')
+        st.download_button('下載生產備註核對 Excel',excel_bytes({'原始備註核對':a,'異常分類明細':h}),'PVF_生產備註核對.xlsx')
+        return
+    st.header('Task 3｜生產異常改善分析')
+    valid=a['生產日期'].dropna()
+    if valid.empty: st.warning('生產備註無有效日期。'); return
+    with st.sidebar:
+        st.header('分析條件')
+        mode=st.radio('改善階段',['兩階段','三階段'],horizontal=True,key='task1_phase_mode')
+        phases=[A,B] if mode=='兩階段' else [A,'第一階段改善後','第二階段改善後']
+        defaults=default_phase_windows(valid.min().date(),valid.max().date(),mode); windows=[]
+        for i,(phase,w) in enumerate(zip(phases,defaults)):
+            st.markdown('**'+phase+'**'); c1,c2=st.columns(2)
+            start=c1.text_input('開始日期',w[0].strftime('%Y/%m/%d'),key=f't1_start_{fileid}_{mode}_{i}')
+            end=c2.text_input('結束日期',w[1].strftime('%Y/%m/%d'),key=f't1_end_{fileid}_{mode}_{i}')
+            try: windows.append((manual_date(start),manual_date(end)))
+            except (ValueError,OverflowError): windows.append((None,None))
+    if not all(w[0] and w[1] and w[0]<=w[1] for w in windows) or not all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1)):
+        st.error('請輸入正確日期，各改善期間不得重疊。'); return
+    st.caption('；'.join(f'{p}：{x:%Y/%m/%d}–{y:%Y/%m/%d}' for p,(x,y) in zip(phases,windows)))
+    c1,c2=st.columns(2)
+    layer=c1.radio('塗層',PROD_LAYERS,horizontal=True,key='prod_layer')
+    kind=c2.radio('異常類別',[P_QUALITY,P_SUPPLY,P_PROCESS,'全部問題'],horizontal=True,key='prod_kind')
+    include_trial=st.checkbox('納入備註內明示試塗紀錄（可能與試塗資料重複）',value=False,key='prod_include_trial')
+    h=h.copy(); a=a.copy()
+    for d in [h,a]:
+        d['改善階段']='未選期間'
+        for phase,(start,end) in zip(phases,windows): d.loc[d['生產日期'].between(pd.Timestamp(start),pd.Timestamp(end)),'改善階段']=phase
+    h=h[h['改善階段'].isin(phases)]; a=a[a['改善階段'].isin(phases)]
+    if not include_trial: h=h[h['紀錄範圍'].ne('明示試塗')]
+    if kind!='全部問題': h=h[h['問題類別'].eq(kind)]
+    h=h[h['塗層'].eq(layer)]
+    p=production_pareto(h,phases)
+    st.caption('統計單位：備註 × 塗層 × 異常項目（項次）。占比為各異常項次占比，非生產不良率；同一筆可有多種異常。無法依訂單類型或PASS篩選。')
+    summary=[]
+    for phase in phases:
+        n=h[h['改善階段'].eq(phase)]
+        summary.append({'改善階段':phase,'來源備註數':int(a['改善階段'].eq(phase).sum()),'相關異常備註數':n['備註編號'].nunique(),'異常項次':len(n)})
+    st.dataframe(pd.DataFrame(summary),hide_index=True,use_container_width=True)
+    period=st.radio('顯示階段',['全部階段',*phases],horizontal=True,key='prod_period')
+    for phase in phases if period=='全部階段' else [period]:
+        g=p[p['改善階段'].eq(phase)]
+        fig=coating_pareto_fig(go,g,layer,phase,'生產備註項次')
+        if fig is None: st.info(phase+'：無符合條件的異常紀錄。')
+        else:
+            fig.update_layout(title_text=f'{layer}｜{phase}｜生產異常 Pareto（{int(g["次數"].sum())} 項次）')
+            st.plotly_chart(fig,use_container_width=True,key='prod_chart_'+phase,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','scale':2,'filename':layer+'_'+phase+'_生產Pareto'}})
+    if not p.empty:
+        st.subheader('改善前後｜各異常項次比較')
+        compare=p.pivot(index='異常項目',columns='改善階段',values='次數').reindex(columns=phases).fillna(0).astype(int).reset_index()
+        st.dataframe(compare,hide_index=True,use_container_width=True)
+    st.caption('各階段紀錄時間及生產量可能不同，原始項次差異不能直接解讀為品質改善率。')
+    with st.expander('異常來源與統計明細'):
+        st.dataframe(p.round(2),hide_index=True,use_container_width=True)
+        st.dataframe(h,hide_index=True,use_container_width=True)
+    st.download_button('下載生產異常分析 Excel',excel_bytes({'生產統計':pd.DataFrame(summary),'Pareto':p,'異常明細':h,'來源備註':a}),'PVF_生產異常分析.xlsx')
+
+
+
+# A common ledger for the two stages: one stage + record/attempt + coat + defect.
+# Preserve stage identity and the original category for audit; no date-only matching.
+COMBINED_SOURCES=['試塗','生產']
+COMBINED_MODES=['異常相關次數（含改善試塗）','僅當次有異常依據']
+COMBINED_COLS=['來源','紀錄識別','生產日期','改善階段','塗層','異常項目','原始異常項目','問題類別','試塗結果','原始列號','判定依據','證據']
+COMMON_CATEGORY={
+    '膜厚問題（方向未記錄）':'膜厚異常（方向未註明）',
+    '光澤異常':'光澤異常（方向未註明）',
+    '顆粒／粒狀':'顆粒感','龜裂／漆裂':'龜裂／漆裂','龜裂':'龜裂／漆裂',
+    '塗裝輥痕':'輥痕','鉛筆硬度不足':'鉛筆硬度異常',
+    '黏度異常':'黏度異常（方向未註明）',
+    '底漆問題（項目未記錄）':'塗料異常（項目未註明）',
+}
+def common_category(reason,evidence=''):
+    if reason in ['光澤異常','黏度異常']:
+        prefix='光澤' if reason=='光澤異常' else '[黏粘]度'
+        if re.search(prefix+r'[^,;。]{0,10}?(?:不足|過低|偏低)',norm(evidence)):
+            return '光澤不足' if reason=='光澤異常' else '黏度過低'
+        if re.search(prefix+r'[^,;。]{0,10}?(?:過高|偏高|超過|超標)',norm(evidence)):
+            return '光澤過高' if reason=='光澤異常' else '黏度過高'
+    return COMMON_CATEGORY.get(reason,reason)
+
+def combined_occurrences(tq,production,phases,windows,mode=COMBINED_MODES[0]):
+    base=tq['逐次異常明細']
+    f=tq['已定位異常來源'].copy()
+    if mode==COMBINED_MODES[1]:
+        # Purpose / accepted correction alone is not a demonstrated new defect.
+        # THICKNESS_CHAIN_RULE still has same-attempt thickness evidence.
+        f=f[~f['層別判定'].isin([IMPROVEMENT_RULE,FINAL_REASON_RULE,OK_ADJUST_RULE])]
+    b=base[TRIAL_KEY+[DATE,'試塗結果']].drop_duplicates(TRIAL_KEY)
+    f=f.drop(columns=['試塗結果',DATE],errors='ignore').merge(b,on=TRIAL_KEY,how='inner',validate='many_to_one')
+    rows=[]
+    for _,r in f.iterrows():
+        lay=r['異常塗層']; layer=P_TOP if lay=='面漆' else P_PRIMER if lay in ('底漆','背底漆') else P_OTHER if lay=='製程因素' else P_UNKNOWN
+        orig=r['異常內容']
+        kind=P_PROCESS if orig in PROCESS_FAULTS else P_SUPPLY if orig.startswith(('黏度','流動性')) or orig in ('油漆不足','油漆過期','油漆結塊') else P_QUALITY
+        rows.append(dict(zip(COMBINED_COLS,['試塗',f"{r['事件編號']}/第{int(r['試塗序次'])}次",r[DATE],r['改善階段'],layer,common_category(orig,r.get('判定依據','')),orig,kind,r['試塗結果'],r.get('原始列號',''),r.get('層別判定',''),r.get('判定依據','')])))
+    for _,r in production[production['紀錄範圍'].eq('生產備註')].iterrows():
+        orig=r['異常項目']
+        rows.append(dict(zip(COMBINED_COLS,['生產',r['備註編號'],r[DATE],'未選期間',r['塗層'],common_category(orig,r['證據']),orig,r['問題類別'],'不適用',r['Excel列號'],r['判定依據'],r['證據']])))
+    out=pd.DataFrame(rows,columns=COMBINED_COLS)
+    out[DATE]=pd.to_datetime(out[DATE],errors='coerce')
+    # Reassign both from exactly the same phase windows.
+    out['改善階段']='未選期間'
+    for phase,(start,end) in zip(phases,windows):
+        out.loc[out[DATE].between(pd.Timestamp(start),pd.Timestamp(end)),'改善階段']=phase
+    out=out[out['改善階段'].isin(phases)]
+    # Front and back primer of same attempt with same category = one Primer item.
+    return out.drop_duplicates(['來源','紀錄識別','塗層','異常項目']).reset_index(drop=True)
+
+def combined_pareto(data):
+    cols=['塗層','改善階段','異常項目','試塗次數','生產次數','次數','占比 (%)','累積占比 (%)']
+    rows=[]
+    for (layer,phase),g in data.groupby(['塗層','改善階段']):
+        t=g.groupby(['異常項目','來源']).size().unstack(fill_value=0).reindex(columns=COMBINED_SOURCES,fill_value=0).reset_index()
+        t=t.rename(columns={'試塗':'試塗次數','生產':'生產次數'}); t['次數']=t['試塗次數']+t['生產次數']
+        t=t.sort_values(['次數','異常項目'],ascending=[False,True]).reset_index(drop=True)
+        total=t['次數'].sum(); t['占比 (%)']=100*t['次數']/total; t['累積占比 (%)']=100*t['次數'].cumsum()/total
+        t['塗層']=layer; t['改善階段']=phase; rows.append(t[cols])
+    return pd.concat(rows,ignore_index=True) if rows else pd.DataFrame(columns=cols)
+
+def combined_pareto_fig(go,g,layer,phase):
+    fig=coating_pareto_fig(go,g,layer,phase,'試塗＋生產')
+    if fig is None: return None
+    n=int(g['次數'].sum()); names=g['異常項目'].tolist()
+    fig.data[0].y=(100*g['試塗次數']/n).tolist()
+    fig.data[0].customdata=g['試塗次數'].tolist()
+    fig.data[0].name='試塗'; fig.data[0].marker.color='#397fbe'
+    fig.data[0].hovertemplate='%{x}<br>試塗：%{customdata}次（%{y:.2f}%）<extra></extra>'
+    fig.add_bar(x=names,y=(100*g['生產次數']/n).tolist(),name='生產',marker_color='#32978c',width=.62,customdata=g['生產次數'].tolist(),hovertemplate='%{x}<br>生產：%{customdata}次（%{y:.2f}%）<extra></extra>')
+    fig.data=(fig.data[0],fig.data[2],fig.data[1])
+    fig.update_layout(barmode='stack',title_text=f'{layer}｜{phase}｜試塗＋生產 Pareto（{n} 項次）',
+        height=fig.layout.height+45,margin=dict(t=110),legend=dict(orientation='h',x=.5,xanchor='center',y=1.09,yanchor='bottom',traceorder='normal',borderwidth=0,bgcolor='rgba(255,255,255,0)'))
+    return fig
+
+def combined_view(st,go,tq,production,audit,phases,windows):
+    st.header('Task 3｜試塗＋生產異常綜合分析')
+    st.caption('43CP PVF 全部訂單類型；生產備註無完整訂單／PASS欄位，因此綜合分析不套用試塗訂單、PASS或色號篩選。各階段日期一致。')
+    c1,c2=st.columns(2)
+    layer=c1.radio('塗層',PROD_LAYERS,horizontal=True,key='combined_layer')
+    kind=c2.radio('問題類別',[P_QUALITY,P_SUPPLY,P_PROCESS,'全部問題'],horizontal=True,key='combined_kind')
+    mode=st.radio('試塗計數方式',COMBINED_MODES,horizontal=True,key='combined_mode',help='含改善試塗：依既有Task 3規則，包含延續改善及最終OK的處理目的；僅當次有異常依據：排除只有前次原因或OK調整目的的試塗。')
+    all_rows=combined_occurrences(tq,production,phases,windows,mode)
+    rows=all_rows[all_rows['塗層'].eq(layer)]
+    if kind!='全部問題': rows=rows[rows['問題類別'].eq(kind)]
+    p=combined_pareto(rows)
+    s=[]
+    for phase in phases:
+        h=rows[rows['改善階段'].eq(phase)]
+        trial=int(h['來源'].eq('試塗').sum()); prod=int(h['來源'].eq('生產').sum())
+        s.append({'改善階段':phase,'試塗異常項次':trial,'生產異常項次':prod,'合計項次':trial+prod})
+    summary=pd.DataFrame(s)
+    st.dataframe(summary,hide_index=True,use_container_width=True)
+    st.caption('一次試塗／一筆生產備註，同塗層同異常只計1次。若同一次有兩個不同異常，則計2項次。試塗與生產各自發生時均計入；生產備註內明示試塗的紀錄不重複計入。')
+    if mode==COMBINED_MODES[0]: st.caption('包含為前次異常而進行的改善試塗（含OK），代表異常相關處理負荷，並非每次均實際NG。')
+    period=st.radio('顯示階段',['全部階段',*phases],horizontal=True,key='combined_period')
+    for phase in phases if period=='全部階段' else [period]:
+        h=p[p['改善階段'].eq(phase)]
+        fig=combined_pareto_fig(go,h,layer,phase)
+        if fig is None: st.info(phase+'：無符合條件異常紀錄。')
+        else: st.plotly_chart(fig,use_container_width=True,key='combined_pareto_'+phase,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','scale':2,'filename':layer+'_'+phase+'_綜合Pareto'}})
+    st.subheader('各異常改善前後比較')
+    if not p.empty:
+        t=p.pivot(index='異常項目',columns='改善階段',values=['試塗次數','生產次數','次數'])
+        t=t.reindex(columns=pd.MultiIndex.from_product([['試塗次數','生產次數','次數'],phases])).fillna(0).astype(int)
+        t=t.reindex(columns=pd.MultiIndex.from_tuples([(k,ph) for ph in phases for k in ['試塗次數','生產次數','次數']]))
+        t.columns=[f'{ph}｜'+('合計' if k=='次數' else k) for k,ph in t.columns]
+        st.dataframe(t.reset_index(),hide_index=True,use_container_width=True)
+    st.caption('Pareto分母＝選定塗層及階段之異常項次合計，非生產不良率。生產備註缺少唯一鋼捲／訂單識別，無法保證所有跨檔重複均已排除；同日同類但不同實際紀錄不自動合併。')
+    excluded=production[production['紀錄範圍'].eq('明示試塗')]
+    with st.expander('來源核對／明示試塗排除紀錄'):
+        st.dataframe(rows,hide_index=True,use_container_width=True)
+        st.caption('生產備註內明示試塗者（不納入綜合統計）')
+        st.dataframe(excluded,hide_index=True,use_container_width=True)
+    st.download_button('下載綜合 Pareto Excel',excel_bytes({'綜合統計':summary,'Pareto':p,'選定異常明細':rows,'全部塗層異常明細':all_rows,'明示試塗排除':excluded,'生產備註核對':audit}),'43CP_PVF_試塗及生產綜合Pareto.xlsx')
+
+
+
 def main():
     import streamlit as st
     import plotly.graph_objects as go
     st.set_page_config(page_title='43CP PVF 試塗分析',layout='wide',initial_sidebar_state='expanded')
     st.markdown("<style>[data-testid='stMainBlockContainer'], .main .block-container {max-width: 100%; padding-left: 2rem; padding-right: 2rem;}</style>", unsafe_allow_html=True)
-    st.title('43CP PVF｜逐次試塗品質改善分析')
-    st.caption(f'{APP_VERSION}｜分析範圍：43CP PVF 試塗；自動選取原始資料工作表及辨識PVF。')
+    st.title('43CP PVF｜試塗與生產品質改善分析')
+    st.caption(f'{APP_VERSION}｜分析範圍：43CP PVF 試塗與生產備註；可獨立或合併分析兩種來源。')
     pages=['Task 1｜資料整理與確認','Task 2｜試塗效率改善分析','Task 3｜塗層品質改善分析']
     page=st.radio('功能導覽',pages,index=0,horizontal=True,key='task1_nav',label_visibility='collapsed')
     st.divider()
     with st.sidebar:
         st.header('原始資料上傳')
-        upload=st.file_uploader('上傳原始Excel資料',type=['xlsx','xls'],key='source_upload')
+        upload=st.file_uploader('① 上傳試塗原始Excel',type=['xlsx','xls'],key='source_upload')
+        production_upload=st.file_uploader('② 上傳生產備註 Excel（Time / Note）',type=['xlsx','xls'],key='production_upload')
+    source='試塗資料'
+    if page in [pages[0],pages[2]]:
+        options=['試塗資料','生產備註'] if page==pages[0] else ['試塗＋生產綜合','試塗資料','生產備註']
+        default='試塗＋生產綜合' if page==pages[2] and upload is not None and production_upload is not None else '生產備註' if upload is None and production_upload is not None else '試塗資料'
+        source=st.radio('資料來源',options,index=options.index(default),horizontal=True,key='v22_source_'+page)
+        if source=='試塗＋生產綜合' and (upload is None or production_upload is None):
+            st.info('綜合分析請同時上傳試塗Excel與生產備註Excel。'); return
+        if source=='生產備註':
+            if production_upload is None: st.info('請上傳生產備註 Excel（Time、Note）。'); return
+            datekey=hashlib.sha256((upload or production_upload).getvalue()).hexdigest()[:16]
+            production_view(st,go,production_upload,page==pages[0],datekey)
+            return
     if upload is None:
         st.info('請在左側上傳原始Excel，系統會自動篩選43CP PVF。')
         st.stop()
@@ -3064,9 +3434,22 @@ def main():
     ed=ed[~ed['面漆代碼'].fillna('').str.contains(r'(?<![A-Z0-9])TSBGPC8NQ(?![A-Z0-9])',regex=True,case=False)].copy()
     if ed.empty: st.warning('無納入分析的PVF紀錄。'); return
     lo,hi=ed[DATE].min().date(),ed[DATE].max().date()
+    combined=page==pages[2] and source=='試塗＋生產綜合'
+    prod_audit=prod_faults=None
+    if combined:
+        @st.cache_data(show_spinner=False)
+        def combined_prod_load(raw,version):
+            sheet,d=read_production_notes(raw); a,h=production_notes_extract(d); return sheet,a,h
+        try:
+            prod_sheet,prod_audit,prod_faults=combined_prod_load(production_upload.getvalue(),APP_VERSION)
+            valid=prod_audit[DATE].dropna()
+            if valid.empty: st.warning('生產備註無有效日期。'); return
+            lo=min(lo,valid.min().date()); hi=max(hi,valid.max().date())
+            st.sidebar.caption('生產備註工作表：'+prod_sheet)
+        except Exception as ex: st.error(f'生產備註讀取失敗：{ex}'); return
     with st.sidebar:
         st.header('分析條件')
-        typ=st.radio('訂單類型',[NORMAL,MULTI],horizontal=True,key='task1_order_type')
+        typ='全部訂單' if combined else st.radio('訂單類型',[NORMAL,MULTI],horizontal=True,key='task1_order_type')
         mode=st.radio('改善階段',['兩階段','三階段'],horizontal=True,key='task1_phase_mode')
         phases=[A,B] if mode=='兩階段' else [A,'第一階段改善後','第二階段改善後']
         defaults=default_phase_windows(lo,hi,mode); windows=[]
@@ -3077,13 +3460,15 @@ def main():
             end=c2.text_input('結束日期',w[1].strftime('%Y/%m/%d'),key=f't1_end_{fileid}_{mode}_{i}')
             try: windows.append((manual_date(start),manual_date(end)))
             except (ValueError,OverflowError): windows.append((None,None))
-        with st.expander('篩選色號／工序'):
-            tops=st.multiselect('面漆代碼',sorted(set(ed['面漆代碼'].fillna(''))-{''}))
-            primers=st.multiselect('正面底漆代碼',sorted(set(ed['底漆代碼'].fillna(''))-{''}))
-            passes=st.multiselect('PASS類別',sorted(ed.loc[ed['訂單類型'].eq(typ),'PASS類別'].dropna().unique()))
+        tops=primers=passes=[]
+        if not combined:
+            with st.expander('篩選色號／工序'):
+                tops=st.multiselect('面漆代碼',sorted(set(ed['面漆代碼'].fillna(''))-{''}))
+                primers=st.multiselect('正面底漆代碼',sorted(set(ed['底漆代碼'].fillna(''))-{''}))
+                passes=st.multiselect('PASS類別',sorted(ed.loc[ed['訂單類型'].eq(typ),'PASS類別'].dropna().unique()))
     if not all(w[0] and w[1] and w[0]<=w[1] for w in windows) or not all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1)):
         st.error('請輸入正確日期（YYYY/MM/DD），各改善期間不得重疊。'); return
-    g=ed[ed['訂單類型'].eq(typ)].copy()
+    g=ed.copy() if combined else ed[ed['訂單類型'].eq(typ)].copy()
     if tops: g=g[g['面漆代碼'].isin(tops)]
     if primers: g=g[g['底漆代碼'].isin(primers)]
     if passes: g=g[g['PASS類別'].isin(passes)]
@@ -3092,7 +3477,7 @@ def main():
         g.loc[g[DATE].between(pd.Timestamp(start),pd.Timestamp(end)),'改善階段']=phase
     g=g[g['改善階段'].isin(phases)].copy()
     st.caption(typ+'｜'+'；'.join(f'{p}：{a:%Y/%m/%d}–{b:%Y/%m/%d}' for p,(a,b) in zip(phases,windows)))
-    if g.empty: st.info('選定期間內無符合條件的PVF試塗資料。'); return
+    if g.empty and not combined: st.info('選定期間內無符合條件的PVF試塗資料。'); return
     ll=links[links['事件編號'].isin(g['事件編號'])]
     dd=details[details['事件編號'].isin(g['事件編號'])]
     @st.cache_data(show_spinner=False)
@@ -3101,11 +3486,14 @@ def main():
         faults,_=extract_faults(events,source,observations)
         return trial_quality_analysis(events,ledger,faults,ph,extract_trial_adjustments(events,source))
     with st.spinner('擷取逐次試塗結果、異常及塗層…'):
-        tq=prepare_trials(g,ll,dd,phases,APP_VERSION)
+        if g.empty and combined:
+            tq={'逐次異常明細':pd.DataFrame(columns=TRIAL_KEY+[DATE,'試塗結果']), '已定位異常來源':pd.DataFrame(columns=FAULT_COLUMNS+['改善階段'])}
+        else: tq=prepare_trials(g,ll,dd,phases,APP_VERSION)
     if page==pages[1]:
         task2_view(st,go,g,tq,phases,coating_efficiency(g,tq,phases))
     elif page==pages[2]:
-        task3_view(st,go,tq,phases,coating_quality(tq,phases))
+        if combined: combined_view(st,go,tq,prod_faults,prod_audit,phases,windows)
+        else: task3_view(st,go,tq,phases,coating_quality(tq,phases))
 
 
 if __name__=='__main__': main()
