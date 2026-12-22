@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V29.0'
+APP_VERSION='Task1–4 V30.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -1124,6 +1124,9 @@ def action_records(segment,materials):
     t=norm(segment); rows=[]
     for m in ACTION_RE.finditer(t):
         act=m.group().strip(); prefix=t[max(0,m.start()-35):m.start()]
+        if '爐溫' in act:
+            profile=re.match(r'(?:調整|調高|調低|調降|提高|降低)\s*(?:\d+樓)?\s*爐溫\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)+(?:\s*(?:>|→|->)\s*\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?)+)?',t[m.start():],re.I)
+            if profile: act=profile.group()
         near=re.search(r'('+COAT_LABELS+r')\s*(?:之|的)?\s*$',prefix)
         layer='調整對象未確認'
         if near: layer=layer_name(near.group(1))
@@ -1425,6 +1428,7 @@ def apply_intermediate_improvement(items,event,src,detail,materials):
         if not unique or len({c for _,c in unique})!=1: continue
         if len(unique)>1 and not ({l for l,_ in unique}<={'面漆','底漆'} and next(iter(unique))[1] in ('膜厚不足','膜厚過高')): continue
         if any(l not in ('面漆','底漆','背底漆') for l,_ in unique): continue
+        if any(l.startswith('背') for l,_ in unique) and (SKIP_REAR_RE.search(prev['text']) or SKIP_REAR_RE.search(nxt['text']) or FRONT_ONLY_RE.search(nxt['text'])): continue
         category=next(iter(unique))[1]
         subject=defect_subject(category); text=nxt['text']
         if category.startswith('MEK') and any(x[1]=='OK' for x in nxt['mek_tests']): continue
@@ -1483,6 +1487,7 @@ def apply_accepted_retry_reason(items,event,src,detail,materials):
     for original in prior:
         lay,category=original['異常塗層'],original['異常內容']
         if (lay,category) in current_keys: continue
+        if lay.startswith('背') and (SKIP_REAR_RE.search(previous['text']) or SKIP_REAR_RE.search(terminal['text']) or FRONT_ONLY_RE.search(terminal['text'])): continue
         proof=(f'{FINAL_REASON_RULE}；同訂單{event["訂單號碼"]}／同面漆{event["面漆代碼"]}／同批號{terminal["batch"]}；'
                f'第{previous["raw_n"]}次處理{lay}：{category}（原始列{",".join(map(str,sorted(previous["refs"])))}）；'
                f'第{terminal["raw_n"]}次實測OK（原始列{",".join(map(str,sorted(terminal["refs"])))}）；'
@@ -1635,6 +1640,97 @@ def reconcile_historical_surface(history,rows,events):
             rows.append(item)
     return rows
 
+# A previously produced coil's defect is the reason for the recoat, not a
+# defect measured in the current ordinal. Retain the original note in audit.
+RECOAT_ORIGIN_RE=re.compile(r'因\s*[A-Z0-9]{7,16}\s*(?:膜厚|色差|表面(?:樣態|品質)|光澤)[^,，。;；/\n()]{0,35}?(?:烤品|品保|工程師|課長|現場)?\s*(?:指示|要求|通知|決定)\s*(?:再)?試覆塗[^,，。;；/\n()]*',re.I)
+SKIP_REAR_RE=re.compile(r'背面(?:漆|底漆)?\s*(?:不再|不予|不需|無需|無須|免|取消|停止|不)(?:進行)?(?:覆塗|試塗|再試|重塗)|(?:取消|停止)\s*背面(?:覆塗|試塗)',re.I)
+FRONT_ONLY_RE=re.compile(r'(?:僅|只|單獨)(?:做|試塗|覆塗)?\s*正面|正面(?:單獨|僅|只)(?:試塗|覆塗)',re.I)
+
+def retry_purpose_contexts(event,src,detail):
+    """Use existing event/ordinal links; no new event merging or batch guesses."""
+    if detail is None or detail.empty: return {}
+    top=norm(event.get('面漆代碼',''))
+    if not top or ' / ' in top or re.search(r'衝突|矛盾|跨PASS|承接來源待確認|批號變更|底漆代碼不一致',norm(event.get('確認事項',''))): return {}
+    if norm(event.get('PASS類別','')).startswith('跨PASS'): return {}
+    contexts={}
+    for n,h in detail[detail['事件編號'].eq(event['事件編號'])].groupby('試塗序次'):
+        if pd.isna(n) or len(h)!=1: continue
+        r=h.iloc[0]; raw_n=pd.to_numeric(r.get('原始試塗序次',n),errors='coerce')
+        if pd.isna(raw_n): continue
+        fragments=re.split(r'Excel列(\d+)[:：]',norm(r.get('原始片段','')))
+        refs={int(fragments[i]) for i in range(1,len(fragments),2)}
+        if not refs: continue
+        source=src[src['原始列號'].isin(refs)]
+        if len(source)!=len(refs): continue
+        text='\n'.join(fragments[i] for i in range(2,len(fragments),2))
+        if not text: continue
+        batches=set(); dates=set(); passes=set(); valid=True; source_tops=set()
+        for _,rr in source.iterrows():
+            t=norm(rr[REMARK]); codes={c for c in paint_codes(t)[1].split(' / ') if c}
+            if codes and codes!={top}: valid=False; break
+            source_tops.update(codes)
+            bs={b for b,c in batch_pairs(t) if c==top}; all_bs=batch_ids(t)
+            if all_bs and not bs: valid=False; break
+            if bs: batches.add(' + '.join(sorted(bs)))
+            pn=pass_info(t)[0]
+            if pn: passes.add(pn)
+            if pd.notna(rr[DATE]): dates.add(pd.Timestamp(rr[DATE]).normalize())
+        if not valid or len(batches)>1 or len(passes)>1 or len(dates)>1: continue
+        contexts[int(n)]={'raw_n':int(raw_n),'result':r['紀錄結果'],'refs':refs,'text':text,'batches':batches,'dates':dates,'passes':passes,'tops':source_tops}
+    return contexts
+
+def apply_explicit_ok_retry_purpose(items,event,src,detail,materials):
+    """An explicitly OK repeat still consumes a trial to solve prior problems.
+    Works for missing batch and mixed front/rear scopes using linked actual
+    ordinals, but never carries a rear defect into an explicitly front-only retry."""
+    contexts=retry_purpose_contexts(event,src,detail)
+    selected=pd.to_numeric(event.get('採用試塗次序'),errors='coerce')
+    for n,prev in sorted(contexts.items()):
+        nxt=contexts.get(n+1)
+        if not nxt or prev['raw_n']+1!=nxt['raw_n'] or nxt['result']!='OK': continue
+        if prev['batches'] and nxt['batches'] and prev['batches']!=nxt['batches']: continue
+        if prev['passes'] and nxt['passes'] and prev['passes']!=nxt['passes']: continue
+        if prev['dates'] and nxt['dates'] and prev['dates']!=nxt['dates']: continue
+        same_source=bool(prev['refs'] & nxt['refs'])
+        if not same_source and not (norm(event.get('訂單號碼','')) or (prev['tops'] and nxt['tops'] and CONT.search(' '.join(src.loc[src['原始列號'].isin(nxt['refs']),REMARK].astype(str))))): continue
+        prior=[x for x in items if x['試塗序次']==n]
+        if not prior: continue
+        if prev['result']=='NG':
+            if not FOLLOWUP.search(prev['text']): continue
+        elif prev['result']=='OK':
+            if not any(x['層別判定'] in (FINAL_REASON_RULE,IMPROVEMENT_RULE) for x in prior) or (pd.notna(selected) and selected<=n): continue
+        else: continue
+        # A finished/returned episode is not a retry; historical rejects were removed upstream.
+        if re.search(r'退料|暫緩投產|停止試塗|換色生產',current_trial_text(prev['text'])): continue
+        # Confirm explicit OK rather than a conditional approval.
+        if re.search(r'(?<![A-Z])NG(?![A-Z])|不合格|不符|品質疑慮|待確認',nxt['text'],re.I) or QUALITY_RECHECK.search(nxt['text']): continue
+        current=[x for x in items if x['試塗序次']==n+1]
+        oldkeys={(x['異常塗層'],x['異常內容']) for x in prior}
+        currentkeys={(x['異常塗層'],x['異常內容']) for x in current}
+        if currentkeys-oldkeys: continue
+        rear_stopped=bool(SKIP_REAR_RE.search(prev['text']) or SKIP_REAR_RE.search(nxt['text']) or FRONT_ONLY_RE.search(nxt['text']))
+        for original in prior:
+            lay,category=original['異常塗層'],original['異常內容']
+            if (lay,category) in currentkeys: continue
+            if lay.startswith('背'):
+                if rear_stopped or not MEK_REAR_RE.search(nxt['text']) and not re.search(r'背面\s*(?:E\s*[:=]|(?:再)?(?:試塗|覆塗))',nxt['text'],re.I): continue
+            elif lay not in ('面漆','底漆'): continue
+            # Clear source-based pairing: a missing batch stays missing.
+            batch=next(iter(nxt['batches'])) if lay=='面漆' and len(nxt['batches'])==1 else ''
+            action='；'.join(a for _,a in action_records(prev['text'],materials))
+            proof=(f'{FINAL_REASON_RULE}；已連結同一試塗案件第{prev["raw_n"]}次與第{nxt["raw_n"]}次，'
+                   f'前次原始列{",".join(map(str,sorted(prev["refs"])))}：{lay}{category}；明示再試／延續改善；'
+                   f'本次原始列{",".join(map(str,sorted(nxt["refs"])))}：結果OK。'
+                   '本次計入異常相關試塗，非本次新增NG；'+('背面已指示不覆塗，不沿用背面異常；' if rear_stopped else '')+
+                   '批號缺漏不補造；前次判定依據：'+original['判定依據'])
+            new=original.copy()
+            new.update({'試塗序次':n+1,'試塗階段':f'第{n+1}次','試塗結果':'OK','層別判定':FINAL_REASON_RULE,
+                        '異常角色':'前次異常再試目的（本次OK，非本次NG）','關聯異常':f'第{prev["raw_n"]}次：{category}',
+                        '塗料批號':batch,'同段處置紀錄':('延續前次'+action+'；' if action else '')+'改善後OK',
+                        '調整對象':lay,'匹配詞':'前次異常／本次OK（再試目的）','原始列號':', '.join(map(str,sorted(nxt['refs']))),'判定依據':proof})
+            items.append(new); currentkeys.add((lay,category))
+    return items
+
 def extract_faults(events, links, detail=None):
     """One event × observed attempt × layer × specific defect; unresolved ordinal is not a counted attempt."""
     rows=[]; assessments=[]; history=[]
@@ -1655,6 +1751,8 @@ def extract_faults(events, links, detail=None):
                 if n is not None and str(n) in ordinal_map: n=ordinal_map[str(n)]
                 if n is None and pd.notna(r.get('推定試塗序次')): n=int(r['推定試塗序次'])
                 segment=re.sub(r'試塗\s*\([^)]*\)', '', segment0, flags=re.I)
+                if not re.match(r'\s*(?:第\s*'+NUM+r'\s*次|試(?:塗)?\s*\d+)',segment,re.I):
+                    segment=RECOAT_ORIGIN_RE.sub('',segment)
                 segment=re.sub(r'因第\s*\d+\s*pass[^。\n)]*', '', segment, flags=re.I)
                 segment=re.sub(r'\d{1,2}/\d{1,2}試塗[^,，。\n]*退料','',segment)
                 # A final header summary is not an extra numbered trial. Link only to corroborating last-trial evidence below.
@@ -1828,6 +1926,7 @@ def extract_faults(events, links, detail=None):
         items=apply_thickness_retry_chain(items,event,src,detail,materials)
         items=apply_intermediate_improvement(items,event,src,detail,materials)
         items=apply_accepted_retry_reason(items,event,src,detail,materials)
+        items=apply_explicit_ok_retry_purpose(items,event,src,detail,materials)
         merged={}
         def merge_evidence(a,b):
             if b['層別判定']=='明示／製程' and a['層別判定']!='明示／製程':
@@ -2201,7 +2300,7 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None,detail_only=F
     results=base['試塗結果'].tolist()
     def missing_label(k,res,other=False):
         if k[0] in pending_ids: return '待核對（異常次序未明）'
-        if k in ambiguous_keys and not other and not (k in released and not any(x in ('正面（層別未明）','塗層未確認') for x in unresolved_layers.loc[(unresolved_layers['事件編號']==k[0])&(unresolved_layers['試塗序次']==k[1]),'異常塗層'])): return '層別待確認'
+        if k in ambiguous_keys and not other and any(x in ('正面（層別未明）','塗層未確認') for x in unresolved_layers.loc[(unresolved_layers['事件編號']==k[0])&(unresolved_layers['試塗序次']==k[1]),'異常塗層']): return '層別待確認'
         if res=='NG' and k not in observed: return '異常項目未確認' if other else '層別待確認'
         if res in (UNKNOWN,'特採','特採待確認'): return '待確認'
         return '無異常紀錄'
