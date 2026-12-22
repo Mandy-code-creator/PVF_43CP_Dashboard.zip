@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V36.0'
+APP_VERSION='Task1–4 V37.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -3134,10 +3134,11 @@ def decision_quality_charts(st,go,dec,phases,key_prefix='t3_quality',combined=Fa
             st.dataframe(excluded_defects,hide_index=True,use_container_width=True)
 
 
-def decision_work_fig(go,frame,phases):
-    h=frame[frame['塗層'].isin(MAIN_COATS)]
+def decision_work_fig(go,frame,phases,coats=None):
+    coats=MAIN_COATS if coats is None else coats
+    h=frame[frame['塗層'].isin(coats)]
     if h.empty or not h['相關試塗'].gt(0).any(): return None
-    order=[(coat,ph) for coat in MAIN_COATS for ph in phases]
+    order=[(coat,ph) for coat in coats for ph in phases]
     h=h.set_index(['塗層','改善階段']).reindex(order)
     x=[coat.split()[0]+'｜'+ph for coat,ph in order]
     fig=go.Figure()
@@ -3146,7 +3147,7 @@ def decision_work_fig(go,frame,phases):
         fig.add_bar(x=x,y=y,name=field,marker_color=color,text=[str(int(v)) if v else '' for v in y],textposition='inside',hovertemplate='%{x}<br>%{fullData.name}：%{y}次<extra></extra>')
     maxv=h['相關試塗'].max()
     fig.add_scatter(x=x,y=h['相關試塗'],text=[f'{int(v)}次' if pd.notna(v) and v else '' for v in h['相關試塗']],mode='text',textposition='top center',showlegend=False,hoverinfo='skip',cliponaxis=False)
-    fig.update_layout(title=dict(text='面漆／底漆｜異常與改善試塗負荷',x=.5),barmode='stack',template='plotly_white',height=435,margin=dict(l=55,r=30,t=115,b=85),legend=dict(orientation='h',x=.5,xanchor='center',y=1.12,yanchor='bottom'),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
+    fig.update_layout(title=dict(text=('面漆／底漆' if len(coats)>1 else coats[0])+'｜異常與改善試塗負荷',x=.5),barmode='stack',template='plotly_white',height=435,margin=dict(l=55,r=30,t=115,b=85),legend=dict(orientation='h',x=.5,xanchor='center',y=1.12,yanchor='bottom'),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
     fig.update_yaxes(title='試塗次數（次）',range=[0,max(1,maxv*1.22)],tickformat='d')
     return fig
 
@@ -3833,13 +3834,109 @@ def combined_view(st,go,tq,production,audit,phases,windows):
 
 
 
-def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_layers=False,mode=COMBINED_MODES[0],include_trial_pareto=False):
+# PPT-only rendering helpers. Reuse application chart data but adapt the
+# canvas, type size and page density to a 16:9 presentation.
+PPT_CHART_WIDTH=1200
+PPT_CHART_HEIGHT=560
+PPT_CHART_SCALE=4
+
+def ppt_normal_scope(g,tq):
+    """Never trust upstream selection or reuse a cross-order summary."""
+    sub=g[g['訂單類型'].eq(NORMAL)].copy()
+    ids=set(sub['事件編號'])
+    return sub,{k:tq[k][tq[k]['事件編號'].isin(ids)].copy()
+                for k in ['逐次異常明細','已定位異常來源']}
+
+def ppt_metric_value(v,unit):
+    if pd.isna(v): return '—'
+    return (f'{float(v):,.0f}' if unit=='次' else f'{float(v):,.2f}')+unit
+
+def ppt_relative_change(a,b):
+    if pd.isna(a) or pd.isna(b) or a<=0: return '—'
+    return f'{(b-a)/a*100:+.2f}%'
+
+def ppt_metric_table(frame,phases,metrics):
+    """All comparison cells explicitly carry their metric unit. Change is always relative %."""
+    rows=[]
+    h=frame.set_index('改善階段').reindex(phases)
+    for title,col,unit in metrics:
+        vs=pd.to_numeric(h[col],errors='coerce').tolist()
+        rows.append({'指標':title,**{ph:ppt_metric_value(v,unit) for ph,v in zip(phases,vs)},
+                     '相對變化 (%)':ppt_relative_change(vs[0],vs[-1])})
+    return pd.DataFrame(rows,columns=['指標',*phases,'相對變化 (%)'])
+
+def ppt_style_figure(go,fig):
+    """Do not change the interactive chart. Give all PPT charts a common,
+    full-slide 1200×560 logical canvas and render at four times resolution."""
+    f=go.Figure(fig)
+    old=f.layout.margin
+    horizontal=any(t.type=='bar' and t.orientation=='h' for t in f.data)
+    x2=getattr(f.layout,'xaxis2',None)
+    is_dumbbell=bool(x2 is not None and x2.domain and x2.visible is False)
+    is_pareto=any(t.type=='scatter' and t.name=='累積比例' for t in f.data)
+    # Slide itself supplies the chart title. Keep legends separate from content.
+    f.update_layout(title=dict(text=''),width=PPT_CHART_WIDTH,height=PPT_CHART_HEIGHT,
+        autosize=False,paper_bgcolor='white',plot_bgcolor='white',
+        font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=19,color='#203344'),
+        margin=dict(l=max(55,int(old.l or 0)),r=max(45,int(old.r or 0),175 if horizontal else 0),
+                    t=100 if f.layout.showlegend is not False else (80 if is_dumbbell else 28),
+                    b=max(70,min(185,int(old.b or 70)))),uniformtext=dict(minsize=15,mode='show'))
+    if f.layout.showlegend is not False:
+        f.update_layout(legend=dict(orientation='h',x=.5,xanchor='center',y=1.05,yanchor='bottom',
+            font=dict(size=17),bgcolor='rgba(255,255,255,0)',borderwidth=0))
+    f.update_xaxes(tickfont=dict(size=17),title_font=dict(size=18),automargin=True)
+    f.update_yaxes(tickfont=dict(size=17),title_font=dict(size=18),automargin=True)
+    for tr in f.data:
+        if tr.type in ('bar','scatter') and getattr(tr,'text',None) is not None:
+            tr.textfont.update(size=17 if is_pareto else 18)
+        if tr.type=='bar' and getattr(tr,'outsidetextfont',None) is not None:
+            tr.outsidetextfont.update(size=17,color='#203344')
+    for ann in f.layout.annotations:
+        ann.font.update(size=17)
+    # Increase contrast and preserve clear marker shapes in the report.
+    if is_dumbbell:
+        f.layout.margin.t=80
+        f.layout.xaxis2.update(visible=False)
+    return f
+
+def ppt_monthly_pages(go,combined,phases,scope,order_type,page_size=12):
+    d=combined[combined['範圍'].eq(scope)&combined['改善階段'].isin(phases)].copy()
+    if d.empty: return
+    d['_phase_order']=d['改善階段'].map({p:i for i,p in enumerate(phases)})
+    d=d.sort_values(['月份','_phase_order'],kind='stable').reset_index(drop=True)
+    full=monthly_combined_fig(go,d,phases,scope,order_type,DOWNTIME_TOTAL,False)
+    if full is None: return
+    means=d.groupby('改善階段')['試塗次數'].mean()
+    for offset in range(0,len(d),page_size):
+        chunk=d.iloc[offset:offset+page_size].reset_index(drop=True)
+        fig=monthly_combined_fig(go,chunk,phases,scope,order_type,DOWNTIME_TOTAL,False)
+        if fig is None: continue
+        fig.update_layout(yaxis_range=full.layout.yaxis.range,yaxis2_range=full.layout.yaxis2.range)
+        # Phase averages remain calculated from the entire selected phase,
+        # not the page subset. Keep comparing on the full-chart scales.
+        for sh in fig.layout.shapes:
+            if sh.type=='line' and sh.yref=='y':
+                idx=max(0,min(len(chunk)-1,int(round((float(sh.x0)+float(sh.x1))/2))))
+                avg=means.get(chunk.iloc[idx]['改善階段'],np.nan)
+                if pd.notna(avg): sh.y0=sh.y1=float(avg)
+        for ann in fig.layout.annotations:
+            # Separate the two series' data labels on narrow monthly slots.
+            if ann.yref=='y2': ann.yshift=max(22,int(ann.yshift or 0))
+        caption=f'{chunk.iloc[0]["月份"]}–{chunk.iloc[-1]["月份"]}'
+        yield caption,fig
+
+def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_layers=True,mode=COMBINED_MODES[0],include_trial_pareto=True):
+    # Production notes have no reliable order-type field, so must not be
+    # used in a normal-order-only report, even if passed by the caller.
+    sub,stq=ppt_normal_scope(g,tq)
+    if sub.empty: raise ValueError('選定期間無一般訂單試塗資料。')
     from pptx import Presentation
     from pptx.util import Inches,Pt
     from pptx.dml.color import RGBColor
     from pptx.enum.shapes import MSO_SHAPE,MSO_CONNECTOR
     from pptx.enum.text import PP_ALIGN,MSO_ANCHOR
     prs=Presentation(); prs.slide_width=Inches(13.333); prs.slide_height=Inches(7.5)
+    prs._element.set('autoCompressPictures','0')
     navy='#203344'; blue='#397fbe'; green='#32978c'; orange='#d89537'; gray='#64748b'; pale='#e9eef2'
     def rgb(c): return RGBColor.from_string(c.lstrip('#'))
     def txt(sl,x,y,w,h,text,size=15,color=navy,bold=False,align=None):
@@ -3854,220 +3951,193 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
     def line(sl,x1,y1,x2,y2,color='#ccd4db',width=1):
         sh=sl.shapes.add_connector(MSO_CONNECTOR.STRAIGHT,Inches(x1),Inches(y1),Inches(x2),Inches(y2)); sh.line.color.rgb=rgb(color); sh.line.width=Pt(width)
     def slide(title,foot=''):
-        sl=prs.slides.add_slide(prs.slide_layouts[6]); rect(sl,.42,.32,.08,.54,blue); txt(sl,.62,.25,12.1,.7,title,25,bold=True)
-        line(sl,.45,6.95,12.85,6.95)
-        txt(sl,.48,7.01,11.85,.38,foot,10,gray); txt(sl,12.25,7.0,.55,.38,str(len(prs.slides)),10,gray,align=PP_ALIGN.RIGHT)
+        sl=prs.slides.add_slide(prs.slide_layouts[6]); rect(sl,.42,.32,.08,.54,blue); txt(sl,.62,.25,12.1,.7,title,25 if len(title)<=40 else 22,bold=True)
+        line(sl,.45,6.92,12.85,6.92)
+        txt(sl,.48,6.98,11.7,.46,foot,11,gray); txt(sl,12.25,7.0,.55,.38,str(len(prs.slides)),10,gray,align=PP_ALIGN.RIGHT)
         return sl
     def table(title,frame,note='',nrows=7):
         if frame.empty: return
+        nrows=min(7,nrows)
         for offset in range(0,len(frame),nrows):
             sub=frame.iloc[offset:offset+nrows]; cols=list(sub.columns)
             sl=slide(title+(f'（{offset//nrows+1}/{int(np.ceil(len(frame)/nrows))}）' if len(frame)>nrows else ''),note)
             tb=sl.shapes.add_table(len(sub)+1,len(cols),Inches(.50),Inches(1.18),Inches(12.3),Inches(min(5.42,.65*(len(sub)+1)))).table
-            if len(cols)>1:
-                first=min(3.6,max(2.25,12.3/len(cols)*1.35)); tb.columns[0].width=Inches(first)
+            if cols[0]=='序號' and len(cols)==5:
+                for i,w in enumerate([.70,4.25,2.15,2.60,2.60]): tb.columns[i].width=Inches(w)
+            elif len(cols)>1:
+                first=min(4.0,max(2.5,12.3/len(cols)*1.40)); tb.columns[0].width=Inches(first)
                 for i in range(1,len(cols)): tb.columns[i].width=Inches((12.3-first)/(len(cols)-1))
             for j,values in enumerate([cols,*list(sub.itertuples(index=False,name=None))]):
                 for i,v in enumerate(values):
                     c=tb.cell(j,i); c.text=fmt(v); c.margin_left=c.margin_right=Inches(.07); c.margin_top=c.margin_bottom=Inches(.04); c.vertical_anchor=MSO_ANCHOR.MIDDLE
                     c.fill.solid(); c.fill.fore_color.rgb=rgb(navy if j==0 else '#f0f4f7' if j%2 else '#ffffff')
                     for p in c.text_frame.paragraphs:
-                        p.font.name='Microsoft JhengHei'; p.font.size=Pt(15 if len(cols)<=5 else 12); p.font.color.rgb=rgb('#ffffff' if j==0 else navy); p.font.bold=j==0
+                        p.font.name='Microsoft JhengHei'; p.font.size=Pt(17 if len(cols)<=5 else 15 if len(cols)<=6 else 13); p.font.color.rgb=rgb('#ffffff' if j==0 else navy); p.font.bold=j==0
                         p.alignment=PP_ALIGN.LEFT if i==0 else PP_ALIGN.CENTER
-    # All charts below come from the same Plotly factories used by Task 2/3.
-    # The report uses high-resolution PNGs so the original chart design is kept.
-    # Tables, headings and commentary remain editable.
     import plotly.graph_objects as go
     from PIL import Image
-    def chart_png(fig,width=1350):
+    def chart_png(fig):
         try:
-            return fig.to_image(format='png',width=width,height=int(fig.layout.height or 500),scale=2)
+            styled=ppt_style_figure(go,fig)
+            return styled.to_image(format='png',width=PPT_CHART_WIDTH,height=PPT_CHART_HEIGHT,scale=PPT_CHART_SCALE)
         except Exception as ex:
-            raise RuntimeError('Plotly 圖表轉圖失敗；請安裝相容的 plotly、kaleido 及中文字型。'+str(ex)) from ex
-    def place_chart(sl,fig,x,y,w,h,width=1350):
-        if fig is None:
-            txt(sl,x+.15,y+.8,w-.3,.65,'此期間無符合條件的紀錄',16,gray,align=PP_ALIGN.CENTER); return
-        b=chart_png(fig,width)
-        iw,ih=Image.open(io.BytesIO(b)).size
-        sc=min(w/iw,h/ih)
-        sl.shapes.add_picture(io.BytesIO(b),Inches(x+(w-iw*sc)/2),Inches(y+(h-ih*sc)/2),width=Inches(iw*sc),height=Inches(ih*sc))
-    def chart_slide(title,fig,note='',finding=''):
+            raise RuntimeError('Plotly 高解析圖表輸出失敗；請確認 plotly、kaleido、Chrome 及中文字型。'+str(ex)) from ex
+    def chart_slide(title,fig,note=''):
         if fig is None: return
         sl=slide(title,note)
-        if finding: txt(sl,.64,.94,12.03,.68,finding,15,navy,True)
-        place_chart(sl,fig,.5,1.64 if finding else 1.02,12.3,5.25 if finding else 5.88)
-    def chart_pair(title,figs,notes='',finding=''):
-        if not any(f is not None for f in figs): return
-        sl=slide(title,notes)
-        if finding: txt(sl,.63,.96,12.06,.72,finding,15,navy,True)
-        top=1.68 if finding else 1.02
-        for i,fig in enumerate(figs):
-            place_chart(sl,fig,.48+i*6.2,top,6.12,6.8-top,width=735)
-    def num(v,unit=''):
-        if pd.isna(v): return '—'
-        return f'{float(v):.2f}'+unit
-    def delta(a,b,percentage=False):
-        if pd.isna(a) or pd.isna(b): return '—'
-        return f'{b-a:+.2f}'+(' 個百分點' if percentage else '')
-    def rel(a,b):
-        if pd.isna(a) or pd.isna(b) or a<=0: return '—'
-        return f'{(b-a)/a*100:+.2f}%'
-    def get(frame,col):
-        h=frame.set_index('改善階段').reindex(phases)
-        return [pd.to_numeric(v,errors='coerce') for v in h[col]]
-    def diff_table(frame,metrics):
-        result=[]
-        for caption,col,is_pct in metrics:
-            vs=get(frame,col); a,b=vs[0],vs[-1]
-            row={'指標':caption}
-            for ph,v in zip(phases,vs): row[ph]=num(v,'%') if is_pct else num(v)
-            row['首末差值']=delta(a,b,is_pct); row['相對變化']=rel(a,b)
-            result.append(row)
-        return pd.DataFrame(result)
-    def trend_text(frame,col,label,unit='',percentage=False):
-        v=get(frame,col); a,b=v[0],v[-1]
-        if pd.isna(a) or pd.isna(b): return label+'：首末階段資料不足'
-        return f'{label}：{num(a,unit)} → {num(b,unit)}（{delta(a,b,percentage)}'+('' if percentage else unit)+'）'
-    def count_comparison(h,coat,phases):
-        wide=h.pivot(index='異常項目',columns='改善階段',values='次數').reindex(columns=phases).fillna(0).astype(int)
-        wide['首末差值']=wide[phases[-1]]-wide[phases[0]]
-        return wide.sort_values([phases[-1],phases[0]],ascending=False).reset_index()
-    # Cover: make the period and source explicit, rather than asserting improvement.
+        b=chart_png(fig)
+        iw,ih=Image.open(io.BytesIO(b)).size
+        x,y,w,h=.48,1.05,12.37,5.78
+        scale=min(w/iw,h/ih)
+        sl.shapes.add_picture(io.BytesIO(b),Inches(x+(w-iw*scale)/2),Inches(y+(h-ih*scale)/2),
+                              width=Inches(iw*scale),height=Inches(ih*scale))
+    def section(coat,description):
+        sl=prs.slides.add_slide(prs.slide_layouts[6])
+        rect(sl,0,0,13.333,.17,blue if coat==MAIN_COATS[0] else green)
+        txt(sl,.7,2.0,11.85,.85,coat,36,bold=True)
+        txt(sl,.74,3.05,11.75,.65,description,21,gray)
+    def monthly(scope,eff):
+        for span,fig in ppt_monthly_pages(go,eff['Task2_月別試塗與停機'],phases,scope,NORMAL):
+            chart_slide(scope+'｜月別試塗與停機 '+span,fig,
+                '藍柱：試塗次數；橙柱：停機分鐘。分頁共用同一尺度；虛線為完整階段月均試塗次數。')
+    def paired_rates(frame,metric,count,denom,title,small_n=None):
+        # Retain bars/count labels but remove redundant percentage-point axis tags.
+        fig=decision_rate_fig(go,frame,phases,title,metric=metric,count=count,denom=denom,max_items=5,small_n=small_n)
+        if fig is not None:
+            clean=lambda label: str(label).split('｜差 ')[0].split('｜Δ ')[0]
+            for tr in fig.data: tr.y=[clean(v) for v in tr.y]
+            if fig.layout.yaxis.categoryarray is not None:
+                fig.layout.yaxis.categoryarray=[clean(v) for v in fig.layout.yaxis.categoryarray]
+        return fig
+    # Cover and comparable sample context.
     sl=prs.slides.add_slide(prs.slide_layouts[6]); rect(sl,0,0,13.333,.17,blue)
-    txt(sl,.7,1.02,11.9,.8,'43CP PVF 塗料品質改善成效',34,bold=True)
-    txt(sl,.74,2.02,11.8,.58,'試塗效率｜面漆與底漆｜生產異常',22,gray)
-    for i,(ph,(a,b)) in enumerate(zip(phases,windows)): txt(sl,.76,3.02+i*.50,11.7,.43,f'{ph}：{a:%Y/%m/%d} – {b:%Y/%m/%d}',17)
-    txt(sl,.76,5.02,11.7,1.0,('資料來源：試塗原始資料＋PVF生產備註' if prod is not None else '資料來源：試塗原始資料（未上傳生產備註）')+'\nPareto 計數：'+mode,16,gray)
-    # Collect comparable results once. Do not mix general and multi-PASS efficiency.
-    results={}; key_summary=[]
-    for typ in [NORMAL,MULTI]:
-        sub=g[g['訂單類型'].eq(typ)] if len(g) else g
-        if sub.empty: continue
-        ids=set(sub['事件編號']); b=tq['逐次異常明細']; f=tq['已定位異常來源']
-        stq={'逐次異常明細':b[b['事件編號'].isin(ids)],'已定位異常來源':f[f['事件編號'].isin(ids)]}
-        eff=coating_efficiency(sub,stq,phases); q=coating_quality(stq,phases)
-        dec=decision_analysis(stq,phases)
-        results[typ]=(sub,stq,eff,q,dec)
-        over=eff['Task2_整體效率']
-        for label,col in [('實際試塗 (次)','實際已知試塗次數'),('平均停機 (min/次)','平均停機 (min/次)')]:
-            a,bv=get(over,col)[0],get(over,col)[-1]
-            key_summary.append({'訂單／指標':typ+'｜'+label,phases[0]:num(a),phases[-1]:num(bv),'首末差值':delta(a,bv),'相對變化':rel(a,bv)})
-        for coat in MAIN_COATS:
-            t=dec['總覽'][dec['總覽']['塗層'].eq(coat)]
-            a,bv=get(t,'當次異常NG率 (%)')[0],get(t,'當次異常NG率 (%)')[-1]
-            key_summary.append({'訂單／指標':typ+'｜'+coat.split()[0]+'當次異常NG率',phases[0]:num(a,'%'),phases[-1]:num(bv,'%'),'首末差值':delta(a,bv,True),'相對變化':rel(a,bv)})
-    table('改善成效總覽｜首末階段直接比較',pd.DataFrame(key_summary),'差值＝後－前；負值表示指標下降。NG率＝當次有異常依據且整次NG／已知OK、NG次數；前值0不計相對變化。',nrows=8)
-    for typ,(sub,stq,eff,q,dec) in results.items():
-        over=eff['Task2_整體效率']
-        m=[('已知實際試塗 (次)','實際已知試塗次數',False),('配對實際試塗 (次)','可配對實際試塗次數',False),
-           ('配對停機 (min)','可配對停機 (min)',False),('總停機 (min)','總停機 (min)',False),('平均停機 (min/次)','平均停機 (min/次)',False)]
-        table(typ+'｜試塗效率改善前後',diff_table(over,m),'次數與停機各依有效紀錄；期間長短不同，總數不等於不良率。')
-        # For an overall view use the very same phase-metric chart factory as Task 2.
-        chart_pair(typ+'｜試塗與停機變化',[
-            phase_metric_fig(go,over,phases,'實際已知試塗次數','實際試塗次數（次）'),
-            phase_metric_fig(go,over,phases,'平均停機 (min/次)','每次平均停機（min/次）')],
-            '每次平均停機＝配對有效停機分鐘÷配對完整實際試塗次數；非逐次實測。',
-            trend_text(over,'實際已知試塗次數','實際試塗','次')+'；'+trend_text(over,'平均停機 (min/次)','每次平均停機','min/次'))
-        if include_monthly:
-            for scope in ([MONTHLY_SCOPE_ALL,*MAIN_COATS] if month_layers else [MONTHLY_SCOPE_ALL]):
-                fig=monthly_combined_fig(go,eff['Task2_月別試塗與停機'],phases,scope,typ,DOWNTIME_TOTAL,False)
-                chart_slide(typ+'｜'+scope+' 月別趨勢',fig,
-                    '藍柱試塗（左軸）；橙柱停機（右軸）；關聯塗層停機可能重疊，不可相加。')
-        layer_eff=eff['Task2_塗層效率']
-        chart_pair(typ+'｜面漆與底漆每次關聯平均停機',[
-            phase_metric_fig(go,layer_eff[layer_eff['塗層'].eq(coat)],phases,'關聯平均停機 (min/次)',coat+'｜每次關聯平均停機時間')
-            for coat in MAIN_COATS],
+    txt(sl,.7,1.02,11.9,.8,'43CP PVF 一般訂單改善成效',34,bold=True)
+    txt(sl,.74,2.02,11.8,.58,'試塗效率｜面漆 Topcoat｜底漆 Primer coat',22,gray)
+    for i,(ph,(a,b)) in enumerate(zip(phases,windows)):
+        txt(sl,.76,3.02+i*.46,11.7,.45,f'{ph}：{a:%Y/%m/%d} – {b:%Y/%m/%d}',18)
+    txt(sl,.76,5.02,11.7,1.3,'資料來源：一般訂單試塗紀錄；生產備註無訂單類型，未納入。\nPareto 計數：'+mode,17,gray)
+    eff=coating_efficiency(sub,stq,phases)
+    dec=decision_analysis(stq,phases)
+    over=eff['Task2_整體效率']
+    all_metrics=[('實際試塗（樣本量）','實際已知試塗次數','次'),
+                 ('平均停機時間','平均停機 (min/次)',' min/次')]
+    summary=[ppt_metric_table(over,phases,all_metrics)]
+    for coat in MAIN_COATS:
+        t=dec['總覽'][dec['總覽']['塗層'].eq(coat)]
+        summary.append(ppt_metric_table(t,phases,[(coat+' NG率','當次異常NG率 (%)','%')]))
+    unit_note='相對變化＝（末期－首期）÷首期×100%；負值表示下降；首期為0或資料不足顯示—。次數為樣本量。'
+    table('一般訂單｜改善成效總覽',pd.concat(summary,ignore_index=True),unit_note)
+    table('一般訂單｜試塗效率',ppt_metric_table(over,phases,[
+        ('實際試塗次數','實際已知試塗次數','次'),('可配對試塗次數','可配對實際試塗次數','次'),
+        ('可配對停機時間','可配對停機 (min)',' min'),('總停機時間','總停機 (min)',' min'),
+        ('每次平均停機','平均停機 (min/次)',' min/次')]),unit_note)
+    chart_slide('一般訂單｜實際試塗次數',phase_metric_fig(go,over,phases,'實際已知試塗次數','實際試塗次數（次）'),
+        '各期實際試塗樣本量不同，總次數不可直接判定品質改善。')
+    chart_slide('一般訂單｜每次平均停機時間',phase_metric_fig(go,over,phases,'平均停機 (min/次)','每次平均停機（min/次）'),
+        '可配對停機總分鐘÷可配對實際試塗次數，非逐次實測。')
+    if include_monthly: monthly(MONTHLY_SCOPE_ALL,eff)
+    pmode='當次異常依據且NG' if mode==COMBINED_MODES[1] else '相關試塗次數'
+    pp=pareto_tables(stq,phases)
+    for coat in MAIN_COATS:
+        section(coat,'一般訂單｜試塗效率、品質改善、主要異常與色號')
+        overview=dec['總覽'][dec['總覽']['塗層'].eq(coat)]
+        layer=eff['Task2_塗層效率'][eff['Task2_塗層效率']['塗層'].eq(coat)]
+        table(coat+'｜改善前後指標',pd.concat([
+            ppt_metric_table(overview,phases,[
+                ('已知試塗結果（分母）','結果已知','次'),('當次異常且NG','當次異常NG','次'),
+                ('當次異常NG率','當次異常NG率 (%)','%'),('異常相關試塗率','相關試塗率 (%)','%')]),
+            ppt_metric_table(layer,phases,[('每次關聯平均停機','關聯平均停機 (min/次)',' min/次')])
+            ],ignore_index=True),unit_note)
+        chart_slide(coat+'｜每次關聯平均停機',phase_metric_fig(go,layer,phases,'關聯平均停機 (min/次)',coat+'｜每次關聯平均停機'),
             '完整配對停機分鐘÷相關案件全部實際試塗次數；兩層可能重疊，非各層獨占時間。')
-        overview=dec['總覽'][dec['總覽']['塗層'].isin(MAIN_COATS)]
-        chart_slide(typ+'｜面漆與底漆試塗負荷',decision_rate_fig(go,overview,phases,'面漆／底漆｜異常相關試塗率',metric='相關試塗率 (%)',count='相關試塗',denom='已知試塗'),'相關試塗含處理前次異常的OK試塗；兩層可能重疊。')
-        chart_slide(typ+'｜品質改善多少？',decision_rate_fig(go,overview,phases,'面漆／底漆｜當次異常NG率改善前後'),DECISION_NOTE)
-        chart_slide(typ+'｜異常與改善試塗負荷',decision_work_fig(go,overview,phases),DECISION_WORK_NOTE)
-        for coat in MAIN_COATS:
-            raw=dec['異常'][dec['異常']['塗層'].eq(coat)]
-            active=raw.groupby('項目')['當次異常NG'].sum()
-            strict=raw[raw['項目'].isin(active[active.gt(0)].index)]
-            chart_slide(typ+'｜'+coat+' 哪些異常仍存在？',decision_rate_fig(go,strict,phases,coat+'｜各異常NG率與差值（優先項目）'),DECISION_NOTE,decision_findings(strict,phases))
-            for fig in decision_comparison_pages(go,strict,phases,coat,'dumbbell'):
-                chart_slide(typ+'｜'+coat+' 改善前後異常率對比圖',fig,DECISION_DUMBBELL_NOTE)
-            for fig in decision_comparison_pages(go,strict,phases,coat,'relative'):
-                chart_slide(typ+'｜'+coat+' 各異常項目改善成效（%）',fig,DECISION_RELATIVE_NOTE)
-            relative,_=decision_relative_data(strict,phases)
-            table(typ+'｜'+coat+' 新增異常／無變化',decision_relative_other_table(relative,phases),
-                '首期0%且末期有NG紀錄列為新增異常，不計相對變化百分比；括號為NG次數／已知試塗。',nrows=8)
-            code_label='正面底漆 Front primer' if coat==MAIN_COATS[1] else coat
-            codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
-            chart_slide(typ+'｜'+code_label+' 哪些色號需改善？',decision_rate_fig(go,codes,phases,code_label+'｜色號NG率改善前後（依末期排序）',small_n=DECISION_SAMPLE),'＊N<5為少樣本提示，非顯著性檢定；僅單期不判斷改善。',decision_findings(codes,phases))
+        if include_monthly and month_layers: monthly(coat,eff)
+        chart_slide(coat+'｜異常相關試塗率',paired_rates(overview,'相關試塗率 (%)','相關試塗','已知試塗',coat),
+            '包含改善目的及OK試塗；兩層可能重疊，不可相加。')
+        chart_slide(coat+'｜當次異常NG率',paired_rates(overview,'當次異常NG率 (%)','當次異常NG','結果已知',coat),
+            '當次有異常依據且整次NG÷同階段已知OK／NG試塗；非塗層獨立檢驗不良率。')
+        chart_slide(coat+'｜異常與改善試塗負荷',decision_work_fig(go,overview,phases,[coat]),DECISION_WORK_NOTE)
+        raw=dec['異常'][dec['異常']['塗層'].eq(coat)]
+        active=raw.groupby('項目')['當次異常NG'].sum()
+        strict=raw[raw['項目'].isin(active[active.gt(0)].index)]
+        for kind,builder,title,note in [
+            ('dumbbell',decision_dumbbell_fig,'改善前後異常率對比圖',DECISION_DUMBBELL_NOTE),
+            ('relative',decision_delta_fig,'各異常項目改善成效（%）',DECISION_RELATIVE_NOTE)]:
+            full=builder(go,strict,phases,coat)
+            if full is None: continue
+            figs=list(decision_comparison_pages(go,strict,phases,coat,kind,page_size=10))
+            for i,fig in enumerate(figs):
+                fig.layout.xaxis.range=full.layout.xaxis.range
+                suffix=f'（{i+1}/{len(figs)}）' if len(figs)>1 else ''
+                chart_slide(coat+'｜'+title+suffix,fig,note)
+        relative,excluded=decision_relative_data(strict,phases)
+        table(coat+'｜新增異常／無變化',decision_relative_other_table(relative,phases),
+            '首期0%且末期有NG紀錄列為新增異常，不計相對變化百分比；括號為NG次數／已知試塗。')
+        table(coat+'｜無法比較的異常',excluded,'缺少有效分母時不計改善。')
+        # All phase Paretos get an entire slide. Dense plots use numbered
+        # categories and a complete editable lookup table, not tiny labels.
+        for ph in phases:
+            h=pp[pp['塗層'].eq(coat)&pp['計數方式'].eq(pmode)&pp['改善階段'].eq(ph)].copy()
+            fig=coating_pareto_fig(go,h,coat,ph,pmode)
+            if fig is None: continue
+            rank_ids=[f'{i:02d}' for i in range(1,len(h)+1)]
+            if len(h)>10 or max(h['異常項目'].astype(str).map(len))>12:
+                fig.layout.xaxis.ticktext=[f"{i}<br>{v:.2f}%" if len(h)<=20 else i for i,v in zip(rank_ids,h['占比 (%)'])]
+                fig.layout.xaxis.tickangle=0
+                fig.layout.margin.b=86
+                fig.layout.xaxis.title.text='異常序號（對照次頁明細）'
+                for tr in fig.data:
+                    if tr.type=='scatter' and tr.name=='累積比例':
+                        cv=h['累積占比 (%)'].tolist()
+                        stride=max(1,int(np.ceil(len(h)/7)))
+                        tr.text=[f'{v:.2f}%' if i%stride==0 or i==len(h)-1 else '' for i,v in enumerate(cv)]
+                note='異常項次占比，非生產不良率；各序號的名稱、次數及比例見後續明細。'
+            else:
+                # Keep the actual App labels for smaller Pareto charts.
+                fig.layout.xaxis.tickangle=-35
+                fig.layout.margin.b=max(145,int(fig.layout.margin.b or 0))
+                note='各異常占比及累積比例以同一階段異常項次為分母；非生產不良率。'
+            chart_slide(coat+'｜'+ph+' 異常 Pareto',fig,note)
+            detail=h[['異常項目','次數','占比 (%)','累積占比 (%)']].copy()
+            detail.insert(0,'序號',rank_ids)
+            for c in ['占比 (%)','累積占比 (%)']: detail[c]=detail[c].map(lambda v:f'{v:.2f}%')
+            table(coat+'｜'+ph+' Pareto 明細',detail,'分母為同一階段、同一塗層的異常項次總合；與試塗NG率不同。')
+        code_label='正面底漆 Front primer' if coat==MAIN_COATS[1] else coat
+        codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
+        if not codes.empty:
             code_rank=decision_rank(codes,phases,DECISION_SAMPLE)
-            code_rank=code_rank[code_rank['末期NG次數'].gt(0)].head(6).copy()
+            code_rank['相對變化 (%)']=code_rank['相對下降 (%)'].map(lambda v:f'{-v:+.2f}%' if pd.notna(v) else '—')
             cd=dec['色號異常']; cd=cd[cd['塗層'].eq(code_label)&cd['改善階段'].eq(phases[-1])&cd['當次異常NG'].gt(0)].sort_values('當次異常NG',ascending=False)
-            reasons={c:'；'.join(f"{r['異常項目']} ({int(r['當次異常NG'])})" for _,r in h.head(2).iterrows()) for c,h in cd.groupby('塗料代碼')}
+            reasons={c:'；'.join(f"{r['異常項目']} ({int(r['當次異常NG'])}次)" for _,r in h.head(2).iterrows()) for c,h in cd.groupby('塗料代碼')}
             code_rank['末期主要異常']=code_rank['項目'].map(reasons).fillna('—')
-            table(typ+'｜'+code_label+' 末期需追蹤色號',code_rank[['項目',phases[0],phases[-1],'首末差值（百分點）','判讀','末期主要異常']].round(2).rename(columns={'項目':'塗料代碼'}),'各期k/N為當次異常NG／已知結果；低樣本或僅單期不判定改善。',nrows=6)
-        if include_trial_pareto or prod is None:
-            pmode='當次異常依據且NG' if mode==COMBINED_MODES[1] else '相關試塗次數'
-            pp=pareto_tables(stq,phases)
-            for coat in MAIN_COATS:
-                h=pp[pp['塗層'].eq(coat)&pp['計數方式'].eq(pmode)]
-                if h.empty: continue
-                figs=[coating_pareto_fig(go,h[h['改善階段'].eq(ph)],coat,ph,pmode) for ph in phases]
-                if len(phases)==2: chart_pair(typ+'｜'+coat+' 異常Pareto前後比較',figs,'Pareto分母為異常項次總和；累積至100%。')
-                else:
-                    for ph,fig in zip(phases,figs): chart_slide(typ+'｜'+coat+'｜'+ph,fig,'Pareto分母為異常項次總和；累積至100%。')
-    if prod is not None:
-        rows=combined_occurrences(tq,prod,phases,windows,mode)
-        p=combined_pareto(rows[rows['問題類別'].eq(P_QUALITY)])
-        for coat in MAIN_COATS:
-            h=p[p['塗層'].eq(coat)]
-            if h.empty: continue
-            chart_slide(coat+'｜試塗與生產異常項次',combined_source_fig(go,h,phases,coat),'生產備註缺乏生產量分母；只比較記錄項次。')
-            overview=h.groupby('改善階段')[['試塗次數','生產次數','次數']].sum().reindex(phases,fill_value=0).reset_index()
-            table(coat+'｜試塗＋生產異常紀錄量',overview.rename(columns={'試塗次數':'試塗異常項次','生產次數':'生產異常項次','次數':'合計項次'}),
-                '明示試塗的生產備註排除；無生產量分母，記錄量不作為品質改善指標。')
-            # Use the original stacked bar and cumulative line from the app, with no collapsing of categories.
-            for ph in phases:
-                hh=h[h['改善階段'].eq(ph)]
-                chart_slide(coat+'｜'+ph+' 綜合 Pareto',combined_pareto_fig(go,hh,coat,ph),
-                    '藍＝試塗；綠＝生產；累積比例以所選階段所有異常項次計算。')
-            table(coat+'｜各異常原始項次（核對用）',count_comparison(h,coat,phases).drop(columns='首末差值'),'各期試塗次數及產量不同，不以原始項次判定品質改善；0為未記錄。')
-        unresolved=p[p['塗層'].eq('層別未確認')]
-        if not unresolved.empty:
-            table('層別未確認｜異常備註核對',count_comparison(unresolved,'層別未確認',phases),'不將未確認異常強制併入面漆或底漆。')
-        supply=combined_pareto(rows[rows['問題類別'].eq(P_SUPPLY)])
-        if not supply.empty:
-            table('塗料／供料問題（與品質異常分列）',supply[['塗層','改善階段','異常項目','試塗次數','生產次數','次數']],'油漆不足／結塊等獨立列示。')
-    # Retain the user's requested code-level review as an appendix.
-    codes=tq.get('色號逐次比較',pd.DataFrame())
-    if not codes.empty:
-        for coat in ['面漆 Topcoat','正面底漆 Front primer']:
-            h=codes[(codes['塗層']==coat)&(codes['異常項目']=='全部異常')][['塗料代碼',*phases,'差值 (百分點)']]
-            table('各面漆色號改善前後異常統計表' if coat=='面漆 Topcoat' else '各底漆色號改善前後異常統計表',h,'同代碼相關試塗次數／已知試塗次數；非生產不良率。')
+            title='各面漆色號改善前後異常統計表' if coat==MAIN_COATS[0] else '各底漆色號改善前後異常統計表'
+            table(title,code_rank[['項目',*phases,'相對變化 (%)','判讀','末期主要異常']].rename(columns={'項目':'塗料代碼'}),
+                '各期：NG次數／已知OK、NG試塗次數（%）；N<5或僅單期不判定改善。底漆僅已知正面底漆代碼。',nrows=5)
     sl=slide('判讀限制與後續重點')
-    txt(sl,.65,1.22,11.9,1.04,'• 以試塗相關NG率及平均停機判讀改善方向；以 Pareto 辨識主要異常。\n• 改善處理目的亦可計入相關試塗，但不等同當次NG。',19)
-    txt(sl,.65,2.68,11.9,1.3,'• 關聯停機為案件整筆時間，不可視為各塗層獨占時間。\n• 生產備註缺乏產量及唯一鋼捲識別，跨檔完全去重及生產不良率尚無法確認。',19)
-    txt(sl,.65,4.45,11.9,1.0,'• 對末期主要異常及未確認層別，回查對應原始備註及實際生產結果。',19)
+    txt(sl,.65,1.22,11.9,1.04,'• 僅一般訂單；試塗樣本數不同，品質改善以NG率而非原始項次判讀。\n• 異常相關試塗包含改善目的，不等於當次NG。',19)
+    txt(sl,.65,2.68,11.9,1.3,'• 關聯停機為整筆案件時間，面漆與底漆不可加總。\n• 生產備註缺乏訂單類型及產量分母，本報告不混入生產異常。',19)
+    txt(sl,.65,4.45,11.9,1.0,'• 針對末期主要異常及少樣本色號，回查原始試塗紀錄與實際結果。',19)
     stream=io.BytesIO(); prs.save(stream); return stream.getvalue()
 
-
 def report_view(st,g,tq,phases,windows,prod):
-    st.header('Task 4｜分析報告輸出')
-    st.caption('依目前改善期間，自動包含一般訂單、多PASS訂單、面漆／底漆及已上傳的生產備註；PPT使用App相同Plotly圖表（高解析PNG），表格可編輯。')
-    if g.empty and prod is None: st.warning('選定期間內無試塗或生產資料。'); return
-    if prod is None: st.info('未上傳生產備註，PPT僅包含試塗分析。')
-    include_monthly=st.checkbox('包含月別試塗次數與停機時間圖',True,key='report_month')
-    month_layers=st.checkbox('另附面漆／底漆分層月別圖',False,key='report_month_layers',disabled=not include_monthly)
-    include_trial_pareto=st.checkbox('另附各訂單類型單獨試塗 Pareto（綜合Pareto仍保留）',False,key='report_trial_pareto',disabled=prod is None)
+    st.header('Task 4｜一般訂單分析報告輸出')
+    st.caption('暫時僅輸出一般訂單：整體效率、面漆 Topcoat 與底漆 Primer coat 各自獨立章節。生產備註無訂單類型，暫不納入PPT；Task 3綜合分析仍保留。')
+    sub,stq=ppt_normal_scope(g,tq)
+    if sub.empty:
+        st.warning('選定期間內無一般訂單試塗資料。'); return
+    include_monthly=st.checkbox('包含整體及面漆／底漆月別試塗與停機圖',True,key='report_month_v37')
     mode=st.radio('Pareto試塗計數方式',COMBINED_MODES,horizontal=True,key='report_mode')
-    sig=hashlib.sha256((APP_VERSION+str(windows)+str(include_monthly)+str(month_layers)+str(include_trial_pareto)+mode+g.to_json(date_format='iso',force_ascii=False)+tq['已定位異常來源'].to_json(date_format='iso',force_ascii=False)+(prod.to_json(date_format='iso',force_ascii=False) if prod is not None else '')).encode()).hexdigest()
-    if st.button('產生 PPT 改善成效簡報',type='primary'):
+    st.caption('每張圖獨立投影片、放大字體、高解析PNG（4800×2240）；表格可編輯，變化欄統一為相對變化（%）。')
+    sig=hashlib.sha256((APP_VERSION+str(windows)+str(include_monthly)+mode+sub.to_json(date_format='iso',force_ascii=False)+stq['逐次異常明細'].to_json(date_format='iso',force_ascii=False)+stq['已定位異常來源'].to_json(date_format='iso',force_ascii=False)).encode()).hexdigest()
+    if st.button('產生一般訂單 PPT 改善成效簡報',type='primary'):
         try:
-            with st.spinner('建立PPT（使用與App相同的Plotly圖表，請稍候）…'):
-                data=pvf_ppt_report(g,tq,phases,windows,prod,include_monthly,month_layers,mode,include_trial_pareto)
+            with st.spinner('建立高解析PPT，請稍候…'):
+                data=pvf_ppt_report(sub,stq,phases,windows,None,include_monthly,True,mode,True)
                 st.session_state['pvf_ppt_export']=(sig,data)
         except ImportError as ex: st.error('無法建立PPT：請確認 requirements.txt 的 python-pptx、plotly、kaleido。'+str(ex))
         except Exception as ex: st.error('PPT產生失敗：'+str(ex))
     old=st.session_state.get('pvf_ppt_export')
     if old and old[0]==sig:
-        st.download_button('下載 PPT 簡報',old[1],'43CP_PVF_改善成效.pptx',mime='application/vnd.openxmlformats-officedocument.presentationml.presentation',type='primary')
+        st.download_button('下載 PPT 簡報',old[1],'43CP_PVF_一般訂單_改善成效.pptx',mime='application/vnd.openxmlformats-officedocument.presentationml.presentation',type='primary')
 
 
 def main():
@@ -4309,7 +4379,7 @@ def main():
     report=page==pages[3]
     combined=report or (page==pages[2] and source=='試塗＋生產綜合')
     prod_audit=prod_faults=None
-    if combined and production_upload is not None:
+    if combined and not report and production_upload is not None:
         @st.cache_data(show_spinner=False)
         def combined_prod_load(raw,version):
             sheet,d=read_production_notes(raw); a,h=production_notes_extract(d); return sheet,a,h
@@ -4322,7 +4392,7 @@ def main():
         except Exception as ex: st.error(f'生產備註讀取失敗：{ex}'); return
     with st.sidebar:
         st.header('分析條件')
-        typ='全部訂單' if combined else st.radio('訂單類型',[NORMAL,MULTI],horizontal=True,key='task1_order_type')
+        typ=NORMAL if report else ('全部訂單' if combined else st.radio('訂單類型',[NORMAL,MULTI],horizontal=True,key='task1_order_type'))
         mode=st.radio('改善階段',['兩階段','三階段'],horizontal=True,key='task1_phase_mode')
         phases=[A,B] if mode=='兩階段' else [A,'第一階段改善後','第二階段改善後']
         defaults=default_phase_windows(lo,hi,mode); windows=[]
@@ -4341,7 +4411,7 @@ def main():
                 passes=st.multiselect('PASS類別',sorted(ed.loc[ed['訂單類型'].eq(typ),'PASS類別'].dropna().unique()))
     if not all(w[0] and w[1] and w[0]<=w[1] for w in windows) or not all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1)):
         st.error('請輸入正確日期（YYYY/MM/DD），各改善期間不得重疊。'); return
-    g=ed.copy() if combined else ed[ed['訂單類型'].eq(typ)].copy()
+    g=ed.copy() if combined and not report else ed[ed['訂單類型'].eq(typ)].copy()
     if tops: g=g[g['面漆代碼'].isin(tops)]
     if primers: g=g[g['底漆代碼'].isin(primers)]
     if passes: g=g[g['PASS類別'].isin(passes)]
