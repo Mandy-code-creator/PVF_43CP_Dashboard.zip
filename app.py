@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V27.0'
+APP_VERSION='Task1–4 V28.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -258,6 +258,16 @@ NO_PRODUCTION=re.compile(r'暫緩投產|暫不投產|不予投產|不投產|停�
 SPECIAL_PRODUCTION=re.compile(r'(?:客戶|業主|客方|客人)[^\n。；]{0,35}(?:同意|允許|接受)[^\n。；]{0,16}(?:投產|生產)|特採|特別放行',re.I)
 
 
+FINAL_HEADER_RE=re.compile(r'(?:最終試塗結果|試塗最終結果)\s*[:：]?\s*OK(?![A-Z])[^\n)）]*',re.I)
+FINAL_DEVIATION_RE=re.compile(r'(?:色差|膜厚|光澤|表面(?:樣態|品質)|MEK|物性)[^,，。；;\n/]{0,22}?(?:不符|不合格|超規|過大|過低|過高|不足|不佳|不良|NG)',re.I)
+FINAL_RELEASE_RULE='最終異常同意投產（品質NG）'
+
+def final_release_headers(text):
+    """Explicit final OK is a release, not conformance, when the same summary states a defect."""
+    return [m.group() for m in FINAL_HEADER_RE.finditer(norm(text))
+            if FINAL_DEVIATION_RE.search(m.group()) and APPROVAL.search(m.group())
+            and not NO_PRODUCTION.search(m.group()) and not RETURN.search(m.group())]
+
 def outcome(ts, lasttext, obs, explicit, plain, hard_closed, pending):
     """Return final result, production disposition, evidence, selected trial and closure.
     Unknown observations remain unknown. An all-NG inference requires a closed event.
@@ -269,7 +279,7 @@ def outcome(ts, lasttext, obs, explicit, plain, hard_closed, pending):
     # Generic result is an event summary; explicit final takes precedence.
     summary=explicit or plain
     production=bool(picked or PRODUCTION_OK.search(current))
-    special=bool(SPECIAL_PRODUCTION.search(current))
+    special=bool(SPECIAL_PRODUCTION.search(current) or final_release_headers(ts))
     # Do not interpret '不退料/無需退料' or a conditional return as an actual return.
     return_text=re.sub(r'(?:不需|無需|不用|不|未|若|如需|必要時)(?:暫時)?退料', '', current)
     returned=bool(RETURN.search(return_text)); stopped=bool(NO_PRODUCTION.search(current))
@@ -281,7 +291,7 @@ def outcome(ts, lasttext, obs, explicit, plain, hard_closed, pending):
     if summary=='NG' and (production or special or last=='OK'):
         return '',UNKNOWN,'最終NG與生產指示/末次OK矛盾，需核對',0,False
     if returned: return 'NG','退料','備註明示退料',0,True
-    if special: return '特採','特採投產','客戶同意或特採放行',chosen,True
+    if special: return '特採','特採投產',FINAL_RELEASE_RULE if final_release_headers(ts) else '客戶同意或特採放行',chosen,True
     if summary=='OK': return 'OK','可投產','試塗結果明示OK'+(f'；採用第{chosen}次條件' if chosen else ''),chosen,True
     if production: return 'OK','可投產','依生產指示推定OK'+(f'；採用第{chosen}次條件' if chosen else ''),chosen,True
     if all_ng and not pending and (hard_closed or stopped or summary=='NG'):
@@ -306,7 +316,7 @@ RETRY=re.compile(r'再試(?:塗|一次)|再試一次|重新試塗|再取板|重�
 
 def infer_retry_count(lasttext, obs, final, terminal, chosen, flags):
     nmax=max(obs,default=0)
-    if not nmax or not terminal or final!='OK' or obs[nmax].get('res')!='NG': return None
+    if not nmax or not terminal or (final!='OK' and not (final=='特採' and final_release_headers(lasttext))) or obs[nmax].get('res')!='NG': return None
     if chosen or any('衝突' in f or '矛盾' in f for f in flags): return None
     last_marks=markers(lasttext)
     if not last_marks or last_marks[-1][0]!=nmax or last_marks[-1][1]!='NG': return None
@@ -599,7 +609,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
             k=number(explicit_total.group(1) or explicit_total.group(2))
             if k>=nmax: n=float(k); basis=explicit_total.group()
         elif retry_count is not None:
-            suggested=float(retry_count); lower=suggested; method='合理推定'; basis=f'第{nmax}次NG＋調整再試＋本筆試塗結果OK；未見額外試塗，推定第{retry_count}次；自動納入統計'
+            suggested=float(retry_count); lower=suggested; method='合理推定'; basis=f'第{nmax}次NG＋調整再試＋本筆'+('最終異常同意投產' if final_release_headers(lasttext) else '試塗結果OK')+f'；未見額外試塗，推定第{retry_count}次；自動納入統計'
         elif nmax and terminal and not (pending and (not final or (final=='OK' and obs[nmax].get('res')=='NG' and not chosen))) and (not chosen or chosen<=nmax):
             n=float(nmax); basis=f'最高明示試塗序次：第{nmax}次；'+('退料/結束' if e['hard_closed'] else '有結束結果')
         elif (not nmax and not e['final'] and len(e['rows'])==1 and terminal
@@ -658,7 +668,7 @@ def parse_source(df, source_sheet='Sheet1', selected_pvf=False):
         # Earlier NG is not evidence of a final concession when an explicit OK and selected trial exist.
         special=bool(production=='特採投產' or (APPROVAL.search(ts) and DEVIATION.search(ts) and not (final=='OK' and chosen)))
         if special and not END_SWITCH.search(lasttext) and not (first=='OK' and nmax>=2 and final=='NG' and obs.get(nmax,{}).get('res')=='NG'):
-            flags.add('特採/條件放行待核對')
+            if not final_release_headers(ts): flags.add('特採/條件放行待核對')
             if first=='OK' and (nmax<=1 or re.search(r'第一次.{0,75}(?:同意|暫留)',ts)): first='特採待確認'
             if final=='OK': final='特採待確認'; production='特採待確認'; final_basis+='；條件放行待核對'
             if inferred_first=='OK': inferred_first='特採待確認'
@@ -1439,7 +1449,7 @@ def apply_intermediate_improvement(items,event,src,detail,materials):
             items.append(new)
     return items
 
-FINAL_REASON_RULE='採用OK異常關聯規則（使用者確認）'
+FINAL_REASON_RULE='前次異常再試關聯規則（使用者確認）'
 
 def apply_accepted_retry_reason(items,event,src,detail,materials):
     """The accepted retry consumed a production trial to address prior issues.
@@ -1564,8 +1574,8 @@ def extract_faults(events, links, detail=None):
                 # A final header summary is not an extra numbered trial. Link only to corroborating last-trial evidence below.
                 # Split the header at the final-result marker so earlier background does not become a final defect.
                 pieces=[(n, '第'+str(n)+'次' if n is not None else '次序未註明',segment)]
-                if n is None:
-                    final=re.search(r'最終試塗結果\s*[:：]?',segment)
+                if n is None or (n is not None and not re.match(r'\s*(?:第\s*'+NUM+r'\s*次|試(?:塗)?\s*\d+)',segment,re.I)):
+                    final=re.search(r'(?:最終試塗結果|試塗最終結果)\s*[:：]?',segment)
                     if final: pieces=[(None,'次序未註明',segment[:final.start()]),(None,'最終試塗（次序待核對）',segment[final.start():])]
                 for trial,stage,seg in pieces:
                     front=bool(materials['面漆'][0] or scope_layer=='面漆')
@@ -1691,6 +1701,32 @@ def extract_faults(events, links, detail=None):
                                 source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
                                 if len(source_batches)==1: batch=next(iter(source_batches))
                             items.append({'事件編號':eid,'試塗序次':t,'試塗階段':'第'+str(t)+'次','試塗結果':status,'案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':THICKNESS_INFERENCE_ROLE,'關聯異常':related,'同段處置紀錄':' / '.join(action),'調整對象':' / '.join(adjustment_targets),'匹配詞':'同次MEK／膜厚實測／調整紀錄','原始列號':str(r['原始列號']),'判定依據':evidence})
+        # Explicit final deviation with approval belongs to the documented terminal attempt.
+        # An earlier NG is not a valid substitute for the terminal summary.
+        rc=pd.to_numeric(event.get('試塗次數'),errors='coerce')
+        chosen=pd.to_numeric(event.get('採用試塗次序'),errors='coerce')
+        source_headers={str(r['原始列號']):final_release_headers(current_trial_text(r[REMARK])) for _,r in src.iterrows()}
+        terminal_known=pd.notna(rc) and (pd.isna(chosen) or chosen==rc) and (rc==last or (last is not None and rc==last+1 and '調整再試' in norm(event.get('次數判定依據',''))) or (rc==last+1 if last is not None and norm(event.get('次數判定依據','')).startswith('人工確認') else False))
+        mapped=[]
+        if terminal_known and event.get('生產判定') in ('特採投產','可投產') and not re.search(r'矛盾|衝突',norm(event.get('確認事項',''))):
+            for item in items:
+                hdrs=source_headers.get(item['原始列號'],[])
+                if not pd.isna(item['試塗序次']) or not item['試塗階段'].startswith('最終') or not any(item['匹配詞'] in h for h in hdrs): continue
+                item.update({'試塗序次':int(rc),'試塗階段':f'第{int(rc)}次','試塗結果':'NG','判定依據':item['判定依據']+' ｜ '+FINAL_RELEASE_RULE+'；'+ '；'.join(hdrs),'異常角色':'最終明示不符標準（同意生產不等於合格）','同段處置紀錄':'客戶／權責人員同意生產'})
+                mapped.append(item)
+            # Carry the immediately preceding explicitly stated retry purpose, even if batch
+            # is unrecorded, but only within the same original note and no changed material.
+            for item in list(items):
+                if not mapped or item['試塗序次']!=rc-1 or item['異常塗層'] not in ('面漆','底漆','背底漆') or item['異常內容'] not in THICKNESS_CATEGORIES or item['試塗結果']!='NG': continue
+                if not any(x['原始列號']==item['原始列號'] for x in mapped): continue
+                rr=src[src['原始列號'].astype(str).eq(item['原始列號'])]
+                if len(rr)!=1: continue
+                prev=[seg for n0,seg in fault_segments(current_trial_text(rr.iloc[0][REMARK])) if n0==rc-1]
+                if len(prev)!=1 or not RETRY.search(prev[0]) or not re.search(r'調整膜厚|增加膜厚|提高膜厚|降低膜厚|加厚',prev[0]): continue
+                if CHANGE.search(prev[0]) or ' / ' in materials['面漆'][0] or any(x['試塗序次']==rc and x['異常塗層']==item['異常塗層'] and x['異常內容']==item['異常內容'] for x in items): continue
+                new=item.copy()
+                new.update({'試塗序次':int(rc),'試塗階段':f'第{int(rc)}次','試塗結果':'NG','層別判定':FINAL_REASON_RULE,'異常角色':'前次異常再試目的（非本次膜厚NG證據）','關聯異常':f'第{int(rc)-1}次：'+item['異常內容'],'同段處置紀錄':'調整膜厚再試；同意生產','判定依據':'同一原始備註明示調整膜厚再試；僅記錄再試目的，不判定末次膜厚仍不合格。前次依據：'+item['判定依據']})
+                items.append(new)
         contexts=linked_ng_contexts(event,src,detail,materials)
         items=apply_primer_surface_chain(items,event,src,detail,materials,contexts)
         items=apply_defect_continuity(items,event,materials,contexts)
@@ -1712,6 +1748,7 @@ def extract_faults(events, links, detail=None):
             match=[q for q in merged if isinstance(q[0],int) and q[1:]==k[1:]]
             # Only merge a final summary with the explicitly observed last ordinal. Never merge with first just because the defect repeats.
             if str(k[0]).startswith('最終'):
+                if any(FINAL_RELEASE_RULE in x['判定依據'] for x in items) or any(source_headers.values()): continue
                 match=[q for q in match if q[0]==last and (pd.isna(event.get('試塗次數')) or event.get('試塗次數')==last)]
             if len(match)==1:
                 merge_evidence(merged[match[0]],merged[k]); del merged[k]
@@ -2020,7 +2057,7 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None,detail_only=F
     """One row per known attempt; ordinal-specific documented faults only."""
     ev=g.drop_duplicates('事件編號')
     base=ledger[ledger['事件編號'].isin(ev['事件編號'])].copy().drop_duplicates(TRIAL_KEY)
-    extras=[c for c in ['採用試塗次序','生產判定','確認事項'] if c in ev.columns]
+    extras=[c for c in ['採用試塗次序','生產判定','確認事項','最終結果判定依據'] if c in ev.columns]
     base=base.merge(ev[['事件編號','底漆代碼','試塗次數','首次試塗結果','最終試塗結果',*extras]],on='事件編號',how='left',validate='many_to_one')
     # A one-attempt event with contradictory first/final results needs confirmation.
     # A final event outcome is never automatically a trial outcome.
@@ -2041,11 +2078,16 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None,detail_only=F
     base.loc[improve_mask,'試塗結果']='OK'
     base.loc[improve_mask,'結果依據']=IMPROVEMENT_BASIS
     base=infer_measured_trial_ok(base,loc,pending)
+    released=set(loc.loc[loc['判定依據'].str.contains(FINAL_RELEASE_RULE,regex=False,na=False),TRIAL_KEY].itertuples(index=False,name=None))
+    release_mask=pd.Series([k in released for k in base[TRIAL_KEY].itertuples(index=False,name=None)],index=base.index,dtype=bool)
+    base.loc[release_mask,'試塗結果']='NG'
+    base.loc[release_mask,'結果依據']=FINAL_RELEASE_RULE+'；原文最終OK為放行結果'
     base.loc[base['試塗結果'].isin(['特採','特採待確認']),'試塗結果']='NG'
     # Attach only matched fault records; never copy event-level fault labels to attempts.
     def names(h,include_layer=False):
         inferred=(h['異常角色'].fillna('').str.contains(THICKNESS_INFERENCE_ROLE,regex=False)&h['層別判定'].eq('合理推定')) if '異常角色' in h and '層別判定' in h else pd.Series(False,index=h.index)
         labels=h['異常內容']+pd.Series(np.where(inferred,'（推定）',''),index=h.index)
+        labels=labels+pd.Series(np.where(h['異常角色'].fillna('').str.contains('前次異常再試目的',regex=False),'（再試目的）',''),index=h.index)
         if include_layer: labels=h['異常塗層']+'：'+labels
         return '；'.join(dict.fromkeys(labels))
     # Display quality status independently of the numeric defect counts.
@@ -2059,7 +2101,7 @@ def trial_quality_analysis(g,ledger,faults,phases,adjustments=None,detail_only=F
     results=base['試塗結果'].tolist()
     def missing_label(k,res,other=False):
         if k[0] in pending_ids: return '待核對（異常次序未明）'
-        if k in ambiguous_keys and not other: return '層別待確認'
+        if k in ambiguous_keys and not other and not (k in released and not any(x in ('正面（層別未明）','塗層未確認') for x in unresolved_layers.loc[(unresolved_layers['事件編號']==k[0])&(unresolved_layers['試塗序次']==k[1]),'異常塗層'])): return '層別待確認'
         if res=='NG' and k not in observed: return '異常項目未確認' if other else '層別待確認'
         if res in (UNKNOWN,'特採','特採待確認'): return '待確認'
         return '無異常紀錄'
