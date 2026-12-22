@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V32.0'
+APP_VERSION='Task1–4 V33.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -3043,6 +3043,65 @@ def decision_matrix_fig(go,frame,phases,coat,kind='defect',small_n=None):
     return fig
 
 
+def decision_delta_fig(go,frame,phases,coat):
+    """Diverging percentage-point chart from V31's same NG numerator/denominator."""
+    data,_=decision_matrix_data(frame,phases)
+    if data.empty: return None
+    # Retain all items in the existing table; limit this view only if very dense.
+    total=len(data)
+    if total>15:
+        data=data.assign(_abs=data['差值 (pp)'].abs()).nlargest(15,'_abs')
+    data=data.sort_values(['差值 (pp)','項目'],ascending=[True,True])
+    delta=data['差值 (pp)']
+    limit=max(5,float(delta.abs().max())*1.25)
+    colors=[{'改善':'#27876c','惡化':'#c65c4b','無變化':'#64748b'}[x] for x in data['方向']]
+    texts=[f'{v:+.2f} pp' for v in delta]
+    hover=[f"{r['項目']}<br>{phases[0]}：{r['首期NG']}/{r['首期N']} ({r['首期NG率']:.2f}%)<br>{phases[-1]}：{r['末期NG']}/{r['末期N']} ({r['末期NG率']:.2f}%)<br>差值：{r['差值 (pp)']:+.2f} pp" for _,r in data.iterrows()]
+    fig=go.Figure()
+    fig.add_bar(x=delta,y=data['項目'],orientation='h',marker_color=colors,text=texts,textposition='outside',cliponaxis=False,hovertext=hover,hovertemplate='%{hovertext}<extra></extra>')
+    fig.add_shape(type='line',x0=0,x1=0,y0=0,y1=1,yref='paper',line=dict(color='#87939f',width=1.5))
+    fig.update_layout(title=dict(text=coat+'｜各異常項目改善幅度'+('（變化最大15項）' if total>15 else ''),x=.5),template='plotly_white',height=max(360,len(data)*42+130),margin=dict(l=45,r=75,t=80,b=70),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),showlegend=False)
+    fig.update_xaxes(range=[-limit,limit],title=f'{phases[-1]} − {phases[0]}（百分點 pp；負值改善／正值惡化）',ticksuffix=' pp',automargin=True,zeroline=False)
+    fig.update_yaxes(categoryorder='array',categoryarray=data['項目'].tolist()[::-1],automargin=True)
+    return fig
+
+def decision_three_charts(st,go,dec,phases,key_prefix='t3_three',combined=False):
+    """Always show three named sections, with explicit absence reasons and one scope selector."""
+    st.subheader('改善成效｜三項重點圖表')
+    if combined:
+        st.caption('以下三圖僅使用試塗紀錄（全部訂單類型），依已選改善期間計算NG率。生產備註缺少產量分母及完整色號，不混入NG率；原綜合Pareto與項次分析保留於下方。')
+    else:
+        st.caption('使用同一套試塗NG率；保留原比較圖與Pareto於下方。')
+    label=st.radio('重點圖表塗層',MAIN_COATS+['正面底漆 Front primer','背面底漆 Back primer'],horizontal=True,key=key_prefix+'_coat')
+    small_n=int(st.number_input('少樣本提示門檻（色號各期N，非顯著性檢定）',min_value=1,max_value=100,value=DECISION_SAMPLE,step=1,key=key_prefix+'_n'))
+    raw=dec['異常'][dec['異常']['塗層'].eq(label)]
+    active=raw.groupby('項目')['當次異常NG'].sum()
+    strict=raw[raw['項目'].isin(active[active.gt(0)].index)]
+    code_label='正面底漆 Front primer' if label=='底漆 Primer coat' else label
+    codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
+    st.markdown('#### 改善前後異常率比較矩陣')
+    decision_show(st,decision_matrix_fig(go,strict,phases,label,'defect'),key_prefix+'_defect')
+    st.caption(f'{phases[0]} 對 {phases[-1]}；斜線以下改善，以上惡化；點大小為末期NG次數。若無有效分母，則不繪入。')
+    st.markdown('#### 各異常項目改善幅度')
+    decision_show(st,decision_delta_fig(go,strict,phases,label),key_prefix+'_delta')
+    st.caption('差值＝末期NG率－首期NG率（百分點）。綠色負值為改善，紅色正值為惡化；各項前後次數及分母可滑鼠查看。')
+    st.markdown('#### 各色號改善優先順序矩陣')
+    if label=='底漆 Primer coat': st.caption('色號矩陣僅採已知正面底漆代碼，不以面漆代碼替代。')
+    if codes.empty:
+        st.info('無可確認的本層色號；背面底漆未提供獨立代碼時不以其他塗層代碼替代。')
+    else:
+        rows,excluded=decision_matrix_data(codes,phases,small_n)
+        if rows.empty:
+            st.info(f'依目前門檻 N≥{small_n} 無可同時比較兩期的色號；可調低門檻查看，但少樣本結果僅供觀察。')
+        else:
+            decision_show(st,decision_matrix_fig(go,codes,phases,code_label,'code',small_n),key_prefix+'_code')
+        st.caption(f'橫軸末期NG率；縱軸首末差值（pp）。納入 {len(rows)} 個色號，排除 {len(excluded)} 個少樣本或僅單期色號。')
+        if not excluded.empty:
+            with st.expander('矩陣未納入色號及原因'):
+                st.dataframe(excluded,hide_index=True,use_container_width=True)
+    return small_n
+
+
 def decision_work_fig(go,frame,phases):
     h=frame[frame['塗層'].isin(MAIN_COATS)]
     if h.empty or not h['相關試塗'].gt(0).any(): return None
@@ -3312,6 +3371,7 @@ def task2_view(st,go,g,tq,phases,eff):
 def task3_view(st,go,tq,phases,quality):
     st.header('Task 3｜塗層品質改善分析')
     dec=decision_analysis(tq,phases)
+    small_n=decision_three_charts(st,go,dec,phases,key_prefix='trial_three')
     overview=dec['總覽'][dec['總覽']['塗層'].isin(MAIN_COATS)]
     st.subheader('① 品質改善多少？')
     decision_show(st,decision_rate_fig(go,overview,phases,'面漆／底漆｜當次異常NG率改善前後'),'t3_dec_quality')
@@ -3333,9 +3393,6 @@ def task3_view(st,go,tq,phases,quality):
     strict=raw[raw['項目'].isin(active[active.gt(0)].index)]
     st.markdown('**'+decision_findings(strict,phases)+'**')
     decision_show(st,decision_rate_fig(go,strict,phases,label+'｜各異常NG率與差值（優先項目）'),'t3_dec_defects')
-    st.markdown('**改善前後比較矩陣**')
-    decision_show(st,decision_matrix_fig(go,strict,phases,label,'defect'),'t3_dec_defect_matrix')
-    st.caption(f'比較 {phases[0]} 與 {phases[-1]}；斜線以下為改善、以上為惡化，氣泡越大表示末期NG次數越多。顯示重點標籤，所有項目均可滑鼠查看；無有效分母不繪入。')
     defect_rank=decision_rank(strict,phases)
     st.dataframe(defect_rank.round(2),hide_index=True,use_container_width=True)
     with st.expander('全部異常相關試塗率（含改善目的）與逐次統計'):
@@ -3352,20 +3409,12 @@ def task3_view(st,go,tq,phases,quality):
     if codes.empty: st.info('無可確認的該層塗料代碼；背底漆未提供獨立代碼時不以面漆代碼替代。')
     else:
         if label=='底漆 Primer coat': st.caption('色號比較僅使用已知正面底漆代碼。')
-        small_n=int(st.number_input('少樣本提示門檻（各階段N；非顯著性檢定）',min_value=1,max_value=100,value=DECISION_SAMPLE,step=1,key='t3_sample_warning'))
         ranked=decision_rank(codes,phases,small_n)
         # Show codes having post NG before zero records; one-period cases remain visible
         # and explicitly marked as insufficient for improvement judgement.
         st.markdown('**'+decision_findings(codes,phases)+'**')
         decision_show(st,decision_rate_fig(go,codes,phases,code_label+'｜色號NG率改善前後（依末期排序）',small_n=small_n),'t3_dec_codes')
         st.caption('＊為少樣本；— 表示沒有有效分母。排序依末期NG率／次數；低樣本與僅單期色號不得直接判定改善。')
-        st.markdown('**色號改善優先順序矩陣**')
-        decision_show(st,decision_matrix_fig(go,codes,phases,code_label,'code',small_n),'t3_dec_code_matrix')
-        matrix_rows,matrix_excluded=decision_matrix_data(codes,phases,small_n)
-        st.caption(f'橫軸為 {phases[-1]} NG率，縱軸為首末差值(pp)；越往右上越值得優先追蹤。氣泡大小表示末期NG次數（0次以小點顯示）；共納入 {len(matrix_rows)} 個色號，排除 {len(matrix_excluded)} 個僅單期或少樣本色號。')
-        if not matrix_excluded.empty:
-            with st.expander('矩陣未納入色號及原因'):
-                st.dataframe(matrix_excluded,hide_index=True,use_container_width=True)
         # For each code show specific post-period actual NG reasons (not retry-only reasons).
         post=code_detail[code_detail['改善階段'].eq(phases[-1])&code_detail['當次異常NG'].gt(0)].sort_values('當次異常NG',ascending=False)
         reasons={c:'；'.join(f"{r['異常項目']}({int(r['當次異常NG'])}次)" for _,r in h.head(3).iterrows()) for c,h in post.groupby('塗料代碼')}
@@ -3565,6 +3614,7 @@ def production_view(st,go,upload,task1,fileid):
         st.download_button('下載生產備註核對 Excel',excel_bytes({'原始備註核對':a,'異常分類明細':h}),'PVF_生產備註核對.xlsx')
         return
     st.header('Task 3｜生產異常改善分析')
+    st.info('三項重點圖表需要逐次試塗NG率及色號分母。請將「資料來源」切換為「試塗資料」或「試塗＋生產綜合」；本頁保留生產異常項次分析。')
     valid=a['生產日期'].dropna()
     if valid.empty: st.warning('生產備註無有效日期。'); return
     with st.sidebar:
@@ -3724,6 +3774,15 @@ def combined_compare_figs(go,h,phases,coat,source='試塗＋生產'):
 def combined_view(st,go,tq,production,audit,phases,windows):
     st.header('Task 3｜試塗＋生產異常綜合分析')
     st.caption('43CP PVF 全部訂單類型；生產備註無完整訂單／PASS欄位，因此綜合分析不套用試塗訂單、PASS或色號篩選。各階段日期一致。')
+    if not tq['逐次異常明細'].empty:
+        decision_three_charts(st,go,decision_analysis(tq,phases),phases,key_prefix='combined_three',combined=True)
+    else:
+        st.subheader('改善成效｜三項重點圖表')
+        for title in ['改善前後異常率比較矩陣','各異常項目改善幅度','各色號改善優先順序矩陣']:
+            st.markdown('#### '+title)
+            st.info('選定期間無試塗紀錄。生產備註無有效NG率分母，無法繪製此圖。')
+    st.divider()
+    st.subheader('原試塗＋生產異常綜合分析')
     c1,c2=st.columns(2)
     layer=c1.radio('塗層',PROD_LAYERS,horizontal=True,key='combined_layer')
     kind=c2.radio('問題類別',[P_QUALITY,P_SUPPLY,P_PROCESS,'全部問題'],horizontal=True,key='combined_kind')
@@ -3922,6 +3981,7 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
             strict=raw[raw['項目'].isin(active[active.gt(0)].index)]
             chart_slide(typ+'｜'+coat+' 哪些異常仍存在？',decision_rate_fig(go,strict,phases,coat+'｜各異常NG率與差值（優先項目）'),DECISION_NOTE,decision_findings(strict,phases))
             chart_slide(typ+'｜'+coat+' 異常改善矩陣',decision_matrix_fig(go,strict,phases,coat,'defect'),'首末期NG率比較；斜線下改善、上惡化；氣泡大小為末期NG次數。')
+            chart_slide(typ+'｜'+coat+' 各異常項目改善幅度',decision_delta_fig(go,strict,phases,coat),'差值＝末期NG率－首期NG率（pp）；負值改善，正值惡化。')
             code_label='正面底漆 Front primer' if coat==MAIN_COATS[1] else coat
             codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
             chart_slide(typ+'｜'+code_label+' 哪些色號需改善？',decision_rate_fig(go,codes,phases,code_label+'｜色號NG率改善前後（依末期排序）',small_n=DECISION_SAMPLE),'＊N<5為少樣本提示，非顯著性檢定；僅單期不判斷改善。',decision_findings(codes,phases))
