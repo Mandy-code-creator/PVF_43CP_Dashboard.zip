@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V28.0'
+APP_VERSION='Task1–4 V29.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -1549,9 +1549,95 @@ def apply_thickness_retry_chain(items,event,src,detail,materials):
             items.append(new)
     return items
 
+GENERIC_FILM_RETRY=re.compile(r'(?:調整|調高|調低|調降|提高|降低|增加|減少)\s*(?:(?:正面|面漆|底漆|面底漆|正面底漆|總)\s*)?膜厚[^,，。;；/\n]{0,12}(?:再試(?:塗|一次)|重試)',re.I)
+
+def generic_ng_film_target(segment,nominals,front,rear):
+    """An explicit NG and thickness retry + paired actual readings supports a
+    working layer/direction diagnosis, not a new tolerance or proven root cause."""
+    action=GENERIC_FILM_RETRY.search(segment)
+    if not action or not front or rear or len(nominals)!=1: return None
+    if re.search(r'若|假如|預計|預定|無需|不需|不用|不必|勿',segment[max(0,action.start()-12):action.start()]): return None
+    readings=front_paired_measurements(segment)
+    if not readings: return None
+    noms=next(iter(nominals)); candidates=[]
+    for i,lay in enumerate(('面漆','底漆')):
+        nominal=noms[i]
+        if nominal<=0: return None
+        diffs=[(pair[i]-nominal)/nominal for pair in readings]
+        if all(d>=PRIMER_INFERENCE_SHORTFALL for d in diffs): candidates.append((lay,'膜厚過高',i))
+        elif all(d<=-PRIMER_INFERENCE_SHORTFALL for d in diffs): candidates.append((lay,'膜厚不足',i))
+    if len(candidates)!=1: return None
+    lay,category,i=candidates[0]
+    # Do not contradict a named correction layer or direction.
+    if '面漆' in action.group() and lay!='面漆' or '底漆' in action.group() and lay!='底漆': return None
+    if re.search(r'調高|提高|增加',action.group()) and category!='膜厚不足': return None
+    if re.search(r'調低|調降|降低|減少',action.group()) and category!='膜厚過高': return None
+    values='；'.join(f'總膜厚{a+b:g}−底漆{b:g}=面漆{a:g}um' for a,b in readings)
+    proof=f'本次明示NG及{action.group()}；名目面漆{noms[0]:g}+底漆{noms[1]:g}um；{values}；依唯一明顯偏離的塗層推定{lay}{category}；不代表規格上下限或已確認根因。'
+    return lay,category,action.group(),proof
+
+def historical_surface_retry_items(event,src,items,materials,observations):
+    """Dated rejected surface history is a retry PURPOSE only, not a new-batch defect.
+    Later reconciliation prefers the actually linked previous diagnosis."""
+    if not norm(event.get('訂單號碼','')) or re.search(r'衝突|矛盾|跨PASS',norm(event.get('確認事項',''))): return []
+    new=[]
+    for _,r in src.iterrows():
+        if not bool(r.get('計入試塗停機',True)): continue
+        text=norm(r[REMARK]); segments=fault_segments(text)
+        if not segments or segments[0][0] is not None: continue
+        header=segments[0][1]
+        if not header: continue
+        for hm in HISTORICAL_TRIAL.finditer(header):
+            historical=hm.group()
+            if not FAULT_RE[SURFACE_UNKNOWN].search(historical): continue
+            date_match=re.search(r'(\d{1,2})\s*[/月]\s*(\d{1,2})',historical)
+            if not date_match: continue
+            first=next(((n,seg) for n,seg in segments if n is not None),None)
+            if not first or first[0]!=1: continue
+            ref=str(r['原始列號'])
+            om=json.loads(r.get('原始次序對照') or '{}') if isinstance(r.get('原始次序對照'),str) else {}
+            n=om.get('1',1)
+            if observations.get((event['事件編號'],n))!='NG' or not GENERIC_FILM_RETRY.search(first[1]): continue
+            actual=[x for x in items if x['試塗序次']==n and x['原始列號']==ref]
+            if any(x['異常內容'] in SURFACE_CATEGORIES for x in actual): continue
+            targets={x['異常塗層'] for x in actual if x['異常內容'] in THICKNESS_CATEGORIES and x['異常塗層'] in ('面漆','底漆')}
+            direct=re.search(r'(?:背面底漆|背底漆|正面底漆|面底漆|底漆|正面漆|面漆)\s*表面',historical)
+            lay=layer_name(direct.group()[:-2].strip()) if direct else next(iter(targets)) if len(targets)==1 else '塗層未確認'
+            code,batch=materials.get(lay,('',''))
+            if lay=='面漆':
+                bs={b for b,c in batch_pairs(text) if c==code}; batch=next(iter(bs)) if len(bs)==1 else ''
+            proof=f'原文前次退料：{historical}；本次第1次NG並調整膜厚再試；前次表面問題為再試目的，非新批號已確認表面NG。'
+            if lay in ('面漆','底漆') and not direct: proof+=f'暫依本次膜厚處理層{lay}歸類再試目的；非表面缺陷根因。'
+            new.append({'事件編號':event['事件編號'],'試塗序次':n,'試塗階段':f'第{n}次','試塗結果':'NG','案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':FINAL_REASON_RULE,'塗料代碼':code,'塗料批號':batch,'異常內容':SURFACE_UNKNOWN,'異常角色':'前次異常再試目的（新批號；非本次表面NG證據）','關聯異常':historical,'同段處置紀錄':GENERIC_FILM_RETRY.search(first[1]).group(),'調整對象':lay if lay!='塗層未確認' else '調整對象未確認','匹配詞':historical,'原始列號':ref,'判定依據':proof,'_history_md':(int(date_match.group(1)),int(date_match.group(2))),'_explicit_layer':bool(direct)})
+    return new
+
+def reconcile_historical_surface(history,rows,events):
+    """Resolve the prior dated order/paint episode without merging its trial count or batch."""
+    byid={r['事件編號']:r for _,r in events.iterrows()}
+    for item in history:
+        md=item.pop('_history_md'); explicit=item.pop('_explicit_layer')
+        ev=byid[item['事件編號']]; day=pd.to_datetime(ev[DATE],errors='coerce')
+        if not explicit and pd.notna(day):
+            try:
+                old=pd.Timestamp(year=day.year,month=md[0],day=md[1])
+                if old.normalize()>day.normalize(): old=old.replace(year=old.year-1)
+            except ValueError: old=pd.NaT
+            if pd.notna(old):
+                ids={eid for eid,p in byid.items() if eid!=item['事件編號'] and p['訂單號碼']==ev['訂單號碼'] and p['面漆代碼']==ev['面漆代碼'] and p['PASS類別']==ev['PASS類別'] and pd.notna(pd.to_datetime(p[DATE],errors='coerce')) and pd.to_datetime(p[DATE],errors='coerce').normalize()==old}
+                prior=[x for x in rows if x['事件編號'] in ids and x['異常內容'] in SURFACE_CATEGORIES and x['異常塗層'] in ('面漆','底漆','背底漆','背面漆') and x['試塗結果']=='NG' and x['層別判定'] not in (FINAL_REASON_RULE,IMPROVEMENT_RULE) and pd.notna(x['試塗序次'])]
+                layers={x['異常塗層'] for x in prior}
+                if len(layers)==1:
+                    lay=next(iter(layers)); item['異常塗層']=lay
+                    item['塗料代碼']=norm(ev.get('面漆代碼' if lay=='面漆' else '底漆代碼','')) if lay in ('面漆','底漆') else ''
+                    item['塗料批號']='' # never reuse previous batch number
+                    item['判定依據']=item['判定依據'].split('暫依本次膜厚處理層')[0]+f'已連結{old:%Y-%m-%d}同訂單、同面漆、同PASS之前次NG紀錄；前次判定層別：{lay}；本次僅為再試目的。'
+        if not any(x['事件編號']==item['事件編號'] and x['試塗序次']==item['試塗序次'] and x['異常塗層']==item['異常塗層'] and x['異常內容']==item['異常內容'] for x in rows):
+            rows.append(item)
+    return rows
+
 def extract_faults(events, links, detail=None):
     """One event × observed attempt × layer × specific defect; unresolved ordinal is not a counted attempt."""
-    rows=[]; assessments=[]
+    rows=[]; assessments=[]; history=[]
     observations={} if detail is None else {(r['事件編號'],r['試塗序次']):r['紀錄結果'] for _,r in detail.iterrows()}
     for _,event in events.iterrows():
         eid=event['事件編號']; src=links[links['事件編號'].eq(eid)]; materials=layer_materials(event,src); items=[]
@@ -1693,6 +1779,15 @@ def extract_faults(events, links, detail=None):
                                 source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
                                 if len(source_batches)==1: batch=next(iter(source_batches))
                             items.append({'事件編號':eid,'試塗序次':t,'試塗階段':'第'+str(t)+'次','試塗結果':'OK','案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':OK_ADJUST_RULE,'塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':'OK調整改善項目（不計NG）','關聯異常':'','同段處置紀錄':' / '.join(action) or raw+'後直接生產','調整對象':lay,'匹配詞':raw,'原始列號':str(r['原始列號']),'判定依據':evidence})
+                    if t is not None and status=='NG' and not stage.startswith('最終') and not any(x['試塗序次']==t and x['異常內容'] in THICKNESS_CATEGORIES for x in items):
+                        diag=generic_ng_film_target(seg,row_nominals,front,rear)
+                        if diag:
+                            lay,category,raw,evidence=diag
+                            code,batch=materials.get(lay,('',''))
+                            if lay=='面漆':
+                                source_batches={b for b,c in batch_pairs(r[REMARK]) if c==code}
+                                if len(source_batches)==1: batch=next(iter(source_batches))
+                            items.append({'事件編號':eid,'試塗序次':t,'試塗階段':f'第{t}次','試塗結果':'NG','案件最終判定':event.get('最終試塗結果',UNKNOWN),'生產判定':event.get('生產判定',UNKNOWN),'異常塗層':lay,'層別判定':'合理推定','塗料代碼':code,'塗料批號':batch,'異常內容':category,'異常角色':THICKNESS_INFERENCE_ROLE,'關聯異常':'','同段處置紀錄':raw,'調整對象':lay,'匹配詞':raw,'原始列號':str(r['原始列號']),'判定依據':evidence})
                     if t is not None and status=='NG':
                         for lay,category,related,evidence in mek_thickness_inference(seg,row_nominals,front,rear):
                             if any(x['試塗序次']==t and x['異常塗層']==lay and x['異常內容'].startswith('膜厚') for x in items): continue
@@ -1756,11 +1851,16 @@ def extract_faults(events, links, detail=None):
         for k in list(merged):
             if k[2]==SURFACE_UNKNOWN and any(q[:2]==k[:2] and q[2] in SURFACE_DEFECTS for q in merged):
                 del merged[k]
+        history.extend(historical_surface_retry_items(event,src,list(merged.values()),materials,observations))
         rows.extend(merged.values()); positive={k[1] for k in merged}
         allclean=bool(event.get('試塗次數')==1 and event.get('首次試塗結果')=='OK' and event.get('最終試塗結果')=='OK' and not merged)
         for layer in LAYERS:
             declared=single_trial_layer('',materials,src)
             assessments.append({'事件編號':eid,'異常塗層':layer,'可判定':layer in positive or (allclean and layer==declared)})
+    rows=reconcile_historical_surface(history,rows,events)
+    positive_keys={(x['事件編號'],x['異常塗層']) for x in rows}
+    for x in assessments:
+        if (x['事件編號'],x['異常塗層']) in positive_keys: x['可判定']=True
     return pd.DataFrame(rows,columns=FAULT_COLUMNS),pd.DataFrame(assessments,columns=['事件編號','異常塗層','可判定'])
 
 
