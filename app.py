@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V34.0'
+APP_VERSION='Task1–4 V35.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2977,76 +2977,9 @@ def decision_matrix_data(frame,phases,small_n=None):
         rows.append(dict(zip(cols,[name,int(ka),int(na),int(kz),int(nz),float(before),float(after),d,direction])))
     return pd.DataFrame(rows,columns=cols),pd.DataFrame(excluded,columns=['項目','未納入原因'])
 
-def decision_matrix_fig(go,frame,phases,coat,kind='defect',small_n=None):
-    """Current rate vs change priority matrix; legacy defect calls use dumbbell."""
-    if kind=='defect': return decision_dumbbell_fig(go,frame,phases,coat)
-    data,excluded=decision_matrix_data(frame,phases,small_n if kind=='code' else None)
-    if data.empty: return None
-    data=data.copy()
-    data['_x']=data['首期NG率'] if kind=='defect' else data['末期NG率']
-    data['_y']=data['末期NG率'] if kind=='defect' else data['差值（百分點）']
-    lim=min(100,max(10,10*int(np.ceil(max(data['首期NG率'].max(),data['末期NG率'].max())/10)))) if kind=='defect' else min(100,max(10,10*int(np.ceil(data['_x'].max()/10))))
-    pad=lim*.05
-    yrange=[-pad,lim+pad]
-    if kind=='code':
-        bound=max(5,5*int(np.ceil(data['_y'].abs().max()/5)))
-        yrange=[-bound*1.12,bound*1.12]
-    fig=go.Figure()
-    if kind=='defect':
-        fig.add_shape(type='path',path=f'M 0,0 L 0,{lim} L {lim},{lim} Z',fillcolor='rgba(198,92,75,0.08)',line=dict(width=0),layer='below')
-        fig.add_shape(type='path',path=f'M 0,0 L {lim},0 L {lim},{lim} Z',fillcolor='rgba(39,135,108,0.08)',line=dict(width=0),layer='below')
-        fig.add_shape(type='line',x0=0,x1=lim,y0=0,y1=lim,line=dict(color='#87939f',width=1.6,dash='dash'),layer='below')
-        fig.add_annotation(x=lim*.04,y=lim*.96,text='惡化區域',showarrow=False,xanchor='left',font=dict(color='#b74c3b',size=13))
-        fig.add_annotation(x=lim*.96,y=lim*.04,text='改善區域',showarrow=False,xanchor='right',font=dict(color='#267c61',size=13))
-    else:
-        fig.add_shape(type='rect',x0=0,x1=lim,y0=0,y1=yrange[1],fillcolor='rgba(198,92,75,0.08)',line=dict(width=0),layer='below')
-        fig.add_shape(type='rect',x0=0,x1=lim,y0=yrange[0],y1=0,fillcolor='rgba(39,135,108,0.08)',line=dict(width=0),layer='below')
-        fig.add_shape(type='line',x0=0,x1=lim,y0=0,y1=0,line=dict(color='#87939f',width=1.6,dash='dash'),layer='below')
-        fig.add_annotation(x=lim*.96,y=yrange[1]*.91,text='NG率高且上升 → 優先追蹤',showarrow=False,xanchor='right',font=dict(color='#b74c3b',size=13))
-        fig.add_annotation(x=lim*.96,y=yrange[0]*.91,text='下降但仍可能有NG',showarrow=False,xanchor='right',font=dict(color='#267c61',size=13))
-    # Bubble area increases with the number of post-period NG attempts. Use a
-    # small visible symbol even when count==0; exact counts remain in hover.
-    max_count=max(1,int(data['末期NG'].max()))
-    data['_size']=6+28*np.sqrt(data['末期NG']/max_count)
-    # Limit automatic labels, not plotted data. Avoid crowding near identical
-    # points; show every item through tooltip and the existing detailed table.
-    priority=data.assign(_abs=data['差值（百分點）'].abs()).sort_values(['末期NG率','末期NG','_abs','項目'],ascending=[False,False,False,True])
-    used=[]; labels={}
-    for _,r in priority.iterrows():
-        xx=r['_x']/max(lim,1); yy=(r['_y']-yrange[0])/(yrange[1]-yrange[0])
-        if len(used)>=10 or any(abs(xx-u)<.14 and abs(yy-v)<.10 for u,v in used): continue
-        used.append((xx,yy)); labels[r['項目']]='bottom center' if yy>.77 else ('middle left' if xx>.82 else 'top center')
-    # Identical coordinates still have discoverable tooltips listing all items.
-    hovers={}
-    for _,h in data.groupby(['_x','_y'],sort=False):
-        info='<br>'.join(f"{r['項目']}：{phases[0]} {r['首期NG']}/{r['首期N']} ({r['首期NG率']:.2f}%)；{phases[-1]} {r['末期NG']}/{r['末期N']} ({r['末期NG率']:.2f}%)；Δ {r['差值（百分點）']:+.2f} 百分點" for _,r in h.iterrows())
-        for name in h['項目']: hovers[name]=info
-    for direction,color in [('改善','#27876c'),('無變化','#64748b'),('惡化','#c65c4b')]:
-        h=data[data['方向'].eq(direction)].sort_values('末期NG',ascending=False)
-        if h.empty: continue
-        fig.add_scatter(x=h['_x'],y=h['_y'],mode='markers+text',name=direction,
-            text=[str(name) if name in labels else '' for name in h['項目']],
-            textposition=[labels.get(name,'top center') for name in h['項目']],
-            textfont=dict(size=12,color='#233746'),
-            marker=dict(size=h['_size'],sizemode='diameter',color=color,opacity=.86,line=dict(color='white',width=1)),
-            hovertext=[hovers[n] for n in h['項目']],hovertemplate='%{hovertext}<extra></extra>',cliponaxis=False)
-    title=coat+('｜各異常改善前後比較矩陣' if kind=='defect' else '｜色號改善優先順序矩陣')
-    fig.update_layout(title=dict(text=title,x=.5),template='plotly_white',height=560,
-        margin=dict(l=65,r=55,b=65,t=110),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),
-        legend=dict(orientation='h',x=.5,xanchor='center',y=1.04,yanchor='bottom'),hovermode='closest')
-    fig.update_xaxes(range=[-pad,lim+pad],title=(phases[0]+' 異常NG率 (%)' if kind=='defect' else phases[-1]+' 異常NG率 (%)'),ticksuffix='%',tick0=0,dtick=lim/5,automargin=True,zeroline=False)
-    if kind=='defect':
-        # Identical axis scales make diagonal distance and the parity line meaningful.
-        fig.update_yaxes(range=yrange,title=phases[-1]+' 異常NG率 (%)',ticksuffix='%',tick0=0,dtick=lim/5,scaleanchor='x',scaleratio=1,constrain='domain',automargin=True,zeroline=False)
-        fig.update_xaxes(constrain='domain')
-    else:
-        fig.update_yaxes(range=yrange,title=f'{phases[-1]} − {phases[0]}（百分點）',tick0=0,automargin=True,zeroline=False)
-    return fig
-
-
 # V34: same known-outcome NG rates, displayed as direct before/after
 # comparisons and relative improvement. No change to trial parsing or counts.
-DECISION_DUMBBELL_NOTE='藍灰＝首期，金色＝末期；綠線＝下降，紅線＝上升。標示各期NG率；滑鼠可查看NG次數及分母。無有效分母者不比較。'
+DECISION_DUMBBELL_NOTE='藍灰空心點＝首期，金色實心點＝末期；綠線＝下降，紅線＝上升。N為已知OK／NG試塗次數；比率僅作描述性比較，樣本少時不宜直接判定改善。滑鼠可查各項NG次數與分母。'
 DECISION_RELATIVE_NOTE='改善幅度＝（首期NG率－末期NG率）÷首期NG率×100%；綠色改善，紅色惡化。首期0%且末期有NG列為新增異常（不計百分比），不是0%變化。'
 
 def decision_relative_data(frame,phases):
@@ -3068,7 +3001,7 @@ def decision_compare_hover(r,phases):
             f"<br>{phases[-1]}：{r['末期NG']}/{r['末期N']} ({r['末期NG率']:.2f}%)")
 
 def decision_dumbbell_fig(go,frame,phases,coat,data=None,suffix=''):
-    """Horizontal aligned pairs; readable even for equal rates or small changes."""
+    """Compact chart with a fixed numeric column per period, avoiding marker-label collisions."""
     if data is None: data,_=decision_relative_data(frame,phases)
     if data.empty: return None
     data=decision_compare_order(data,'dumbbell').reset_index(drop=True)
@@ -3077,27 +3010,37 @@ def decision_dumbbell_fig(go,frame,phases,coat,data=None,suffix=''):
         xx=[]; yy=[]
         for i,r in data[data['方向'].eq(direction)].iterrows():
             xx.extend([r['首期NG率'],r['末期NG率'],None]); yy.extend([i,i,None])
-        if xx: fig.add_scatter(x=xx,y=yy,mode='lines',line=dict(color=color,width=3),showlegend=False,hoverinfo='skip')
-    for col,ph,color,position,size,symbol in [
-        ('首期NG率',phases[0],'#64748b','top center',13,'circle-open'),
-        ('末期NG率',phases[-1],'#d59a40','bottom center',9,'circle')]:
-        fig.add_scatter(x=data[col],y=list(range(len(data))),mode='markers+text',name=ph,
+        if xx: fig.add_scatter(x=xx,y=yy,mode='lines',line=dict(color=color,width=2.4),showlegend=False,hoverinfo='skip')
+    ys=list(range(len(data)))
+    hover=[decision_compare_hover(r,phases) for _,r in data.iterrows()]
+    # The numeric labels occupy their own fixed columns, not the data coordinates.
+    # Even identical or nearly identical percentages cannot overlap.
+    for col,ncol,ph,color,size,symbol,xtext,glyph in [
+        ('首期NG率','首期N',phases[0],'#64748b',12,'circle-open',.25,'○'),
+        ('末期NG率','末期N',phases[-1],'#c0872f',8,'circle',.75,'●')]:
+        fig.add_scatter(x=data[col],y=ys,mode='markers',name=ph,
             marker=dict(size=size,color=color,symbol=symbol,line=dict(width=2,color=color)),
-            text=[f'{v:.2f}%' for v in data[col]],textposition=position,textfont=dict(size=13,color=color),
-            hovertext=[decision_compare_hover(r,phases) for _,r in data.iterrows()],
-            hovertemplate='%{hovertext}<extra></extra>',cliponaxis=False)
+            hovertext=hover,hovertemplate='%{hovertext}<extra></extra>',cliponaxis=False,showlegend=False)
+        fig.add_scatter(x=[xtext]*len(data),y=ys,xaxis='x2',mode='text',showlegend=False,
+            text=[f'{v:.2f}%' for v in data[col]],textposition='middle center',
+            textfont=dict(size=13,color=color),hovertext=hover,hovertemplate='%{hovertext}<extra></extra>')
+        ns=data[ncol].astype(int)
+        nlabel=f'N={ns.iloc[0]}' if ns.nunique()==1 else f'N={ns.min()}–{ns.max()}'
+        fig.add_annotation(x=xtext,y=1.025,xref='x2',yref='paper',text=f'<b>{glyph} {ph}</b><br>{nlabel}',
+            xanchor='center',yanchor='bottom',showarrow=False,align='center',font=dict(size=12,color=color))
     mx=float(max(data['首期NG率'].max(),data['末期NG率'].max()))
     step=1 if mx<=5 else 2 if mx<=10 else 5 if mx<=30 else 10 if mx<=60 else 20
     top=max(step,step*int(np.ceil(mx/step)))
-    pad=max(step*.45,top*.06)
-    fig.update_layout(title=dict(text=coat+'｜改善前後異常率對比圖'+suffix,x=.5),
-        template='plotly_white',height=max(340,62*len(data)+150),margin=dict(l=45,r=50,t=100,b=55),
-        legend=dict(orientation='h',x=.5,xanchor='center',y=1.03,yanchor='bottom'),
-        font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),hovermode='closest')
-    fig.update_xaxes(range=[-pad,top+pad],tickmode='array',tickvals=list(range(0,top+1,step)),ticksuffix='%',
-        title='當次異常NG率 (%)',automargin=True,zeroline=False)
-    fig.update_yaxes(range=[len(data)-.5,-.5],tickmode='array',tickvals=list(range(len(data))),ticktext=data['項目'].tolist(),
-        automargin=True,showgrid=True,gridcolor='#eef0f2',zeroline=False)
+    pad=max(step*.35,top*.035)
+    fig.update_layout(title=dict(text=coat+'｜改善前後異常率對比圖'+suffix,x=.5,y=.99,yanchor='top',font=dict(size=15)),
+        template='plotly_white',height=max(240,29*len(data)+118),
+        margin=dict(l=32,r=18,t=78,b=40),showlegend=False,
+        font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=12),hovermode='closest',
+        xaxis2=dict(domain=[.65,1],range=[0,1],visible=False,fixedrange=True,anchor='y'))
+    fig.layout.xaxis.update(domain=[0,.63],range=[-pad,top+pad],tickmode='array',tickvals=list(range(0,top+1,step)),ticksuffix='%',
+        title=dict(text='當次異常NG率 (%)',font=dict(size=12)),automargin=True,zeroline=False)
+    fig.update_yaxes(range=[len(data)-.5,-.5],tickmode='array',tickvals=ys,ticktext=data['項目'].tolist(),
+        tickfont=dict(size=12),automargin=True,showgrid=True,gridcolor='#edf0f2',zeroline=False)
     return fig
 
 def decision_delta_fig(go,frame,phases,coat,data=None,suffix=''):
@@ -3146,55 +3089,38 @@ def decision_delta_fig(go,frame,phases,coat,data=None,suffix=''):
         automargin=True,showgrid=False,zeroline=False)
     return fig
 
-def decision_comparison_pages(go,frame,phases,coat,kind,page_size=9):
+def decision_comparison_pages(go,frame,phases,coat,kind,page_size=None):
     """Same visual factories in PPT; break long plots into readable slides, no missing items."""
     data,_=decision_relative_data(frame,phases)
     data=decision_compare_order(data,kind)
     factory=decision_dumbbell_fig if kind=='dumbbell' else decision_delta_fig
+    if page_size is None: page_size=15 if kind=='dumbbell' else 9
     n=len(data); pages=int(np.ceil(n/page_size))
     for j in range(pages):
         suffix=f'（{j+1}/{pages}）' if pages>1 else ''
         yield factory(go,frame,phases,coat,data=data.iloc[j*page_size:(j+1)*page_size],suffix=suffix)
 
-def decision_three_charts(st,go,dec,phases,key_prefix='t3_three',combined=False):
-    """Always show three named sections, with explicit absence reasons and one scope selector."""
-    st.subheader('改善成效｜三項重點圖表')
+def decision_quality_charts(st,go,dec,phases,key_prefix='t3_quality',combined=False):
+    """Two rate comparisons, without a low-coverage priority matrix."""
+    st.subheader('改善成效｜異常率比較')
     if combined:
-        st.caption('以下三圖僅使用試塗紀錄（全部訂單類型），依已選改善期間計算NG率。生產備註缺少產量分母及完整色號，不混入NG率；原綜合Pareto與項次分析保留於下方。')
+        st.caption('以下圖表僅使用試塗紀錄（全部訂單類型）。生產量分母缺少，不混入NG率；生產及試塗異常仍保留於各期綜合Pareto。')
     else:
-        st.caption('使用同一套試塗NG率；保留原比較圖與Pareto於下方。')
-    label=st.radio('重點圖表塗層',MAIN_COATS+['正面底漆 Front primer','背面底漆 Back primer'],horizontal=True,key=key_prefix+'_coat')
-    small_n=int(st.number_input('少樣本提示門檻（色號各期N，非顯著性檢定）',min_value=1,max_value=100,value=DECISION_SAMPLE,step=1,key=key_prefix+'_n'))
+        st.caption('以各階段已知OK／NG試塗次數為分母，不直接比較異常總次數。')
+    label=st.radio('分析塗層',MAIN_COATS+['正面底漆 Front primer','背面底漆 Back primer'],horizontal=True,key=key_prefix+'_coat')
     raw=dec['異常'][dec['異常']['塗層'].eq(label)]
     active=raw.groupby('項目')['當次異常NG'].sum()
     strict=raw[raw['項目'].isin(active[active.gt(0)].index)]
-    code_label='正面底漆 Front primer' if label=='底漆 Primer coat' else label
-    codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
     st.markdown('#### 改善前後異常率對比圖')
     decision_show(st,decision_dumbbell_fig(go,strict,phases,label),key_prefix+'_defect')
     st.caption(DECISION_DUMBBELL_NOTE)
     st.markdown('#### 各異常項目改善成效（%）')
     decision_show(st,decision_delta_fig(go,strict,phases,label),key_prefix+'_delta')
-    st.caption(DECISION_RELATIVE_NOTE)
+    st.caption(DECISION_RELATIVE_NOTE+' 樣本數差異大時，須搭配各期N及NG次數判讀。')
     _,excluded_defects=decision_relative_data(strict,phases)
     if not excluded_defects.empty:
         with st.expander('無法比較的異常項目及原因'):
             st.dataframe(excluded_defects,hide_index=True,use_container_width=True)
-    st.markdown('#### 各色號改善優先順序矩陣')
-    if label=='底漆 Primer coat': st.caption('色號矩陣僅採已知正面底漆代碼，不以面漆代碼替代。')
-    if codes.empty:
-        st.info('無可確認的本層色號；背面底漆未提供獨立代碼時不以其他塗層代碼替代。')
-    else:
-        rows,excluded=decision_matrix_data(codes,phases,small_n)
-        if rows.empty:
-            st.info(f'依目前門檻 N≥{small_n} 無可同時比較兩期的色號；可調低門檻查看，但少樣本結果僅供觀察。')
-        else:
-            decision_show(st,decision_matrix_fig(go,codes,phases,code_label,'code',small_n),key_prefix+'_code')
-        st.caption(f'橫軸末期NG率；縱軸為末期減首期（百分點，例如8%→3%為−5）。納入 {len(rows)} 個色號，排除 {len(excluded)} 個少樣本或僅單期色號。')
-        if not excluded.empty:
-            with st.expander('矩陣未納入色號及原因'):
-                st.dataframe(excluded,hide_index=True,use_container_width=True)
-    return small_n
 
 
 def decision_work_fig(go,frame,phases):
@@ -3466,7 +3392,7 @@ def task2_view(st,go,g,tq,phases,eff):
 def task3_view(st,go,tq,phases,quality):
     st.header('Task 3｜塗層品質改善分析')
     dec=decision_analysis(tq,phases)
-    small_n=decision_three_charts(st,go,dec,phases,key_prefix='trial_three')
+    decision_quality_charts(st,go,dec,phases,key_prefix='trial_quality')
     overview=dec['總覽'][dec['總覽']['塗層'].isin(MAIN_COATS)]
     st.subheader('① 品質改善多少？')
     decision_show(st,decision_rate_fig(go,overview,phases,'面漆／底漆｜當次異常NG率改善前後'),'t3_dec_quality')
@@ -3504,6 +3430,7 @@ def task3_view(st,go,tq,phases,quality):
     if codes.empty: st.info('無可確認的該層塗料代碼；背底漆未提供獨立代碼時不以面漆代碼替代。')
     else:
         if label=='底漆 Primer coat': st.caption('色號比較僅使用已知正面底漆代碼。')
+        small_n=int(st.number_input('少樣本提示門檻（色號各期N）',min_value=1,max_value=100,value=DECISION_SAMPLE,step=1,key='t3_codes_n'))
         ranked=decision_rank(codes,phases,small_n)
         # Show codes having post NG before zero records; one-period cases remain visible
         # and explicitly marked as insufficient for improvement judgement.
@@ -3709,7 +3636,7 @@ def production_view(st,go,upload,task1,fileid):
         st.download_button('下載生產備註核對 Excel',excel_bytes({'原始備註核對':a,'異常分類明細':h}),'PVF_生產備註核對.xlsx')
         return
     st.header('Task 3｜生產異常改善分析')
-    st.info('三項重點圖表需要逐次試塗NG率及色號分母。請將「資料來源」切換為「試塗資料」或「試塗＋生產綜合」；本頁保留生產異常項次分析。')
+    st.info('改善成效圖表需要各期已知試塗結果分母。請將「資料來源」切換為「試塗資料」或「試塗＋生產綜合」；本頁保留生產異常項次分析。')
     valid=a['生產日期'].dropna()
     if valid.empty: st.warning('生產備註無有效日期。'); return
     with st.sidebar:
@@ -3840,40 +3767,14 @@ def combined_pareto_fig(go,g,layer,phase):
         height=fig.layout.height+45,margin=dict(t=110),legend=dict(orientation='h',x=.5,xanchor='center',y=1.09,yanchor='bottom',traceorder='normal',borderwidth=0,bgcolor='rgba(255,255,255,0)'))
     return fig
 
-def combined_compare_figs(go,h,phases,coat,source='試塗＋生產'):
-    """Aligned categories; counts are occurrence records, not a defect rate."""
-    if h.empty: return []
-    cats=h.groupby('異常項目')['次數'].sum().sort_values(ascending=False).index.tolist()
-    colors=['#64748b','#d79b3e'] if len(phases)==2 else PHASE_COLORS
-    figs=[]
-    for i in range(0,len(cats),6):
-        group=cats[i:i+6]; fig=go.Figure()
-        for phase,color in zip(phases,colors):
-            data=h[h['改善階段'].eq(phase)].set_index('異常項目')['次數'].reindex(group,fill_value=0).astype(int)
-            fig.add_bar(y=group,x=data,orientation='h',name=phase,marker_color=color,text=data.astype(str),
-                        textposition='outside',cliponaxis=False,hovertemplate='%{y}：%{x}次<extra>%{fullData.name}</extra>')
-        title=f'{coat}｜{source}異常項次比較'+(f'（{i//6+1}）' if len(cats)>6 else '')
-        mx=int(h['次數'].max())
-        fig.update_layout(title=title,template='plotly_white',barmode='group',
-            height=max(350,90*len(group)+120),bargap=.25,bargroupgap=.12,
-            margin=dict(l=25,r=75,t=105,b=60),
-            font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=14),
-            legend=dict(orientation='h',y=1.03,x=0,yanchor='bottom'))
-        fig.update_xaxes(title='異常項次（次）',range=[0,max(2,mx*1.22)],dtick=max(1,int(np.ceil(mx/10))),automargin=True)
-        fig.update_yaxes(categoryorder='array',categoryarray=group[::-1],automargin=True)
-        figs.append(fig)
-    return figs
-
-
-
 def combined_view(st,go,tq,production,audit,phases,windows):
     st.header('Task 3｜試塗＋生產異常綜合分析')
     st.caption('43CP PVF 全部訂單類型；生產備註無完整訂單／PASS欄位，因此綜合分析不套用試塗訂單、PASS或色號篩選。各階段日期一致。')
     if not tq['逐次異常明細'].empty:
-        decision_three_charts(st,go,decision_analysis(tq,phases),phases,key_prefix='combined_three',combined=True)
+        decision_quality_charts(st,go,decision_analysis(tq,phases),phases,key_prefix='combined_quality',combined=True)
     else:
-        st.subheader('改善成效｜三項重點圖表')
-        for title in ['改善前後異常率對比圖','各異常項目改善成效（%）','各色號改善優先順序矩陣']:
+        st.subheader('改善成效｜異常率比較')
+        for title in ['改善前後異常率對比圖','各異常項目改善成效（%）']:
             st.markdown('#### '+title)
             st.info('選定期間無試塗紀錄。生產備註無有效NG率分母，無法繪製此圖。')
     st.divider()
@@ -3894,6 +3795,7 @@ def combined_view(st,go,tq,production,audit,phases,windows):
     summary=pd.DataFrame(s)
     decision_show(st,combined_source_fig(go,p,phases,layer),'combined_source_overview')
     st.dataframe(summary,hide_index=True,use_container_width=True)
+    st.caption('上述記錄量僅供核對資料與處理負荷，不代表品質改善；各期試塗次數及產量可能不同。')
     st.caption('一次試塗／一筆生產備註，同塗層同異常只計1次。若同一次有兩個不同異常，則計2項次。試塗與生產各自發生時均計入；生產備註內明示試塗的紀錄不重複計入。')
     if mode==COMBINED_MODES[0]: st.caption('包含為前次異常而進行的改善試塗（含OK），代表異常相關處理負荷，並非每次均實際NG。')
     period=st.radio('顯示階段',['全部階段',*phases],horizontal=True,key='combined_period')
@@ -3902,15 +3804,14 @@ def combined_view(st,go,tq,production,audit,phases,windows):
         fig=combined_pareto_fig(go,h,layer,phase)
         if fig is None: st.info(phase+'：無符合條件異常紀錄。')
         else: st.plotly_chart(fig,use_container_width=True,key='combined_pareto_'+phase,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','scale':2,'filename':layer+'_'+phase+'_綜合Pareto'}})
-    st.subheader('各異常改善前後比較')
-    for i,fig in enumerate(combined_compare_figs(go,p,phases,layer)):
-        st.plotly_chart(fig,use_container_width=True,key='combined_compare_'+str(i),config={'displaylogo':False,'toImageButtonOptions':{'format':'png','scale':2}})
     if not p.empty:
-        t=p.pivot(index='異常項目',columns='改善階段',values=['試塗次數','生產次數','次數'])
-        t=t.reindex(columns=pd.MultiIndex.from_product([['試塗次數','生產次數','次數'],phases])).fillna(0).astype(int)
-        t=t.reindex(columns=pd.MultiIndex.from_tuples([(k,ph) for ph in phases for k in ['試塗次數','生產次數','次數']]))
-        t.columns=[f'{ph}｜'+('合計' if k=='次數' else k) for k,ph in t.columns]
-        st.dataframe(t.reset_index(),hide_index=True,use_container_width=True)
+        with st.expander('各異常原始項次（供核對，不代表改善成效）'):
+            t=p.pivot(index='異常項目',columns='改善階段',values=['試塗次數','生產次數','次數'])
+            t=t.reindex(columns=pd.MultiIndex.from_product([['試塗次數','生產次數','次數'],phases])).fillna(0).astype(int)
+            t=t.reindex(columns=pd.MultiIndex.from_tuples([(k,ph) for ph in phases for k in ['試塗次數','生產次數','次數']]))
+            t.columns=[f'{ph}｜'+('合計' if k=='次數' else k) for k,ph in t.columns]
+            st.dataframe(t.reset_index(),hide_index=True,use_container_width=True)
+            st.caption('各期試塗次數與產量不同，不以原始項次增減判定品質改善。')
     st.caption('Pareto分母＝選定塗層及階段之異常項次合計，非生產不良率。生產備註缺少唯一鋼捲／訂單識別，無法保證所有跨檔重複均已排除；同日同類但不同實際紀錄不自動合併。')
     excluded=production[production['紀錄範圍'].eq('明示試塗')]
     with st.expander('來源核對／明示試塗排除紀錄'):
@@ -4082,7 +3983,6 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
             code_label='正面底漆 Front primer' if coat==MAIN_COATS[1] else coat
             codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
             chart_slide(typ+'｜'+code_label+' 哪些色號需改善？',decision_rate_fig(go,codes,phases,code_label+'｜色號NG率改善前後（依末期排序）',small_n=DECISION_SAMPLE),'＊N<5為少樣本提示，非顯著性檢定；僅單期不判斷改善。',decision_findings(codes,phases))
-            chart_slide(typ+'｜'+code_label+' 色號改善優先矩陣',decision_matrix_fig(go,codes,phases,code_label,'code',DECISION_SAMPLE),'橫軸末期NG率，縱軸首末差值（百分點）；排除少樣本(N<5)及僅單期色號。')
             code_rank=decision_rank(codes,phases,DECISION_SAMPLE)
             code_rank=code_rank[code_rank['末期NG次數'].gt(0)].head(6).copy()
             cd=dec['色號異常']; cd=cd[cd['塗層'].eq(code_label)&cd['改善階段'].eq(phases[-1])&cd['當次異常NG'].gt(0)].sort_values('當次異常NG',ascending=False)
@@ -4107,23 +4007,14 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
             if h.empty: continue
             chart_slide(coat+'｜試塗與生產異常項次',combined_source_fig(go,h,phases,coat),'生產備註缺乏生產量分母；只比較記錄項次。')
             overview=h.groupby('改善階段')[['試塗次數','生產次數','次數']].sum().reindex(phases,fill_value=0).reset_index()
-            table(coat+'｜試塗＋生產異常統計',diff_table(overview,[('試塗異常項次','試塗次數',False),('生產異常項次','生產次數',False),('合計項次','次數',False)]),
-                '明示試塗的生產備註排除；無生產量分母，僅比較記錄項次。')
-            wide=count_comparison(h,coat,phases)
-            post=h[h['改善階段'].eq(phases[-1])].sort_values('次數',ascending=False)
-            finding=''
-            if not post.empty:
-                r=post.iloc[0]; before=h[h['改善階段'].eq(phases[0])&h['異常項目'].eq(r['異常項目'])]['次數'].sum()
-                finding=f"末期主要異常：{r['異常項目']}；{int(before)} → {int(r['次數'])} 項次（占末期 {r['占比 (%)']:.2f}%）"
-            for i,fig in enumerate(combined_compare_figs(go,h,phases,coat)):
-                chart_slide(coat+'｜綜合異常改善前後'+(f'（{i+1}）' if i else ''),fig,
-                    '比較同項異常的前後記錄數；非實際生產不良率。',finding if i==0 else '')
+            table(coat+'｜試塗＋生產異常紀錄量',overview.rename(columns={'試塗次數':'試塗異常項次','生產次數':'生產異常項次','次數':'合計項次'}),
+                '明示試塗的生產備註排除；無生產量分母，記錄量不作為品質改善指標。')
             # Use the original stacked bar and cumulative line from the app, with no collapsing of categories.
             for ph in phases:
                 hh=h[h['改善階段'].eq(ph)]
                 chart_slide(coat+'｜'+ph+' 綜合 Pareto',combined_pareto_fig(go,hh,coat,ph),
                     '藍＝試塗；綠＝生產；累積比例以所選階段所有異常項次計算。')
-            table(coat+'｜各異常項次變化',wide,'差值＝末期－前期；未記錄項目顯示0，不表示零缺陷。')
+            table(coat+'｜各異常原始項次（核對用）',count_comparison(h,coat,phases).drop(columns='首末差值'),'各期試塗次數及產量不同，不以原始項次判定品質改善；0為未記錄。')
         unresolved=p[p['塗層'].eq('層別未確認')]
         if not unresolved.empty:
             table('層別未確認｜異常備註核對',count_comparison(unresolved,'層別未確認',phases),'不將未確認異常強制併入面漆或底漆。')
