@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V35.0'
+APP_VERSION='Task1–4 V36.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -2980,7 +2980,7 @@ def decision_matrix_data(frame,phases,small_n=None):
 # V34: same known-outcome NG rates, displayed as direct before/after
 # comparisons and relative improvement. No change to trial parsing or counts.
 DECISION_DUMBBELL_NOTE='藍灰空心點＝首期，金色實心點＝末期；綠線＝下降，紅線＝上升。N為已知OK／NG試塗次數；比率僅作描述性比較，樣本少時不宜直接判定改善。滑鼠可查各項NG次數與分母。'
-DECISION_RELATIVE_NOTE='改善幅度＝（首期NG率－末期NG率）÷首期NG率×100%；綠色改善，紅色惡化。首期0%且末期有NG列為新增異常（不計百分比），不是0%變化。'
+DECISION_RELATIVE_NOTE='改善幅度＝（首期NG率－末期NG率）÷首期NG率×100%；綠色改善，紅色惡化。圖中僅顯示有變化且可計算的項目；新增異常及無變化另表列示。'
 
 def decision_relative_data(frame,phases):
     data,excluded=decision_matrix_data(frame,phases)
@@ -3043,58 +3043,58 @@ def decision_dumbbell_fig(go,frame,phases,coat,data=None,suffix=''):
         tickfont=dict(size=12),automargin=True,showgrid=True,gridcolor='#edf0f2',zeroline=False)
     return fig
 
+def decision_relative_groups(data):
+    """Separate genuine relative changes from zero-baseline and unchanged records."""
+    changed=data[data['方向'].isin(['改善','惡化']) & data['改善成效 (%)'].notna()].copy()
+    other=data[data['方向'].isin(['新增異常','無變化'])].copy()
+    other=other.sort_values(['方向','末期NG率','項目'],ascending=[True,False,True])
+    return changed,other
+
+def decision_relative_other_table(data,phases):
+    """Preserve all values and actual denominators outside the change chart."""
+    _,other=decision_relative_groups(data)
+    out=[]
+    for _,r in other.iterrows():
+        out.append({'異常項目':r['項目'],
+            phases[0]:f"{r['首期NG率']:.2f}% ({int(r['首期NG'])}/{int(r['首期N'])})",
+            phases[-1]:f"{r['末期NG率']:.2f}% ({int(r['末期NG'])}/{int(r['末期N'])})",
+            '判讀':r['方向']})
+    return pd.DataFrame(out,columns=['異常項目',phases[0],phases[-1],'判讀'])
+
 def decision_delta_fig(go,frame,phases,coat,data=None,suffix=''):
-    """Relative improvement: positive is better, undefined new issues are not numeric bars."""
+    """Compact bars only; zero-baseline and unchanged cases belong in the related table."""
     if data is None: data,_=decision_relative_data(frame,phases)
+    data,_=decision_relative_groups(data)
     if data.empty: return None
     data=decision_compare_order(data,'relative').reset_index(drop=True)
-    def label(r):
-        v=r['改善成效 (%)']
-        if r['方向']=='新增異常': return '新增異常'
-        if r['方向']=='無變化': return '無變化'
-        return f"{r['方向']} {abs(v):.2f}%"
-    def hover(r):
-        return decision_compare_hover(r,phases)+'<br>'+label(r)
-    data['_label']=[label(r) for _,r in data.iterrows()]
-    values=data['改善成效 (%)']
-    valid=values.dropna()
-    lo=min(0.,float(valid.min())) if len(valid) else 0.
-    hi=max(0.,float(valid.max())) if len(valid) else 0.
+    delta=data['改善成效 (%)']
+    lo=min(0.,float(delta.min())); hi=max(0.,float(delta.max()))
     span=max(20.,hi-lo)
-    # Red/green bars use the actual rates, never an artificial cap.
-    # New anomalies are a separate diamond symbol anchored at zero, not a 0% bar.
+    texts=[f"{r['方向']} {abs(r['改善成效 (%)']):.2f}%" for _,r in data.iterrows()]
+    hover=[decision_compare_hover(r,phases)+'<br>'+label for (_,r),label in zip(data.iterrows(),texts)]
+    labels=[f"{r['項目']}｜{r['首期NG率']:.2f}% → {r['末期NG率']:.2f}%" for _,r in data.iterrows()]
     fig=go.Figure()
-    colors={'改善':'#27876c','惡化':'#c65c4b','無變化':'#64748b','新增異常':'#c65c4b'}
-    bars=data[data['方向'].isin(['改善','惡化'])]
-    if not bars.empty:
-        fig.add_bar(x=bars['改善成效 (%)'],y=bars.index.tolist(),orientation='h',
-            marker_color=[colors[x] for x in bars['方向']],text=bars['_label'].tolist(),
-            textposition='outside',cliponaxis=False,showlegend=False,
-            hovertext=[hover(r) for _,r in bars.iterrows()],hovertemplate='%{hovertext}<extra></extra>')
-    for direction,symbol in [('新增異常','diamond'),('無變化','circle')]:
-        h=data[data['方向'].eq(direction)]
-        if h.empty: continue
-        fig.add_scatter(x=[0]*len(h),y=h.index.tolist(),mode='markers+text',name=direction,
-            marker=dict(size=9,color=colors[direction],symbol=symbol),text=h['_label'].tolist(),
-            textposition='middle right',textfont=dict(color=colors[direction],size=13),showlegend=False,cliponaxis=False,
-            hovertext=[hover(r) for _,r in h.iterrows()],hovertemplate='%{hovertext}<extra></extra>')
-    labels=[f"{r['項目']}<br>{r['首期NG率']:.2f}% → {r['末期NG率']:.2f}%" for _,r in data.iterrows()]
-    fig.add_shape(type='line',x0=0,x1=0,y0=0,y1=1,yref='paper',line=dict(color='#87939f',width=1.3),layer='below')
-    fig.update_layout(title=dict(text=coat+'｜各異常項目改善成效（%）'+suffix,x=.5),
-        template='plotly_white',height=max(340,60*len(data)+130),margin=dict(l=45,r=55,t=70,b=70),
-        font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13),showlegend=False,bargap=.42)
-    fig.update_xaxes(range=[lo-span*.18,hi+span*.23],title='相對改善幅度（%）：正值改善／負值惡化',
+    fig.add_bar(x=delta,y=list(range(len(data))),orientation='h',
+        marker_color=['#27876c' if d=='改善' else '#c65c4b' for d in data['方向']],
+        text=texts,textfont=dict(size=12),textposition='outside',cliponaxis=False,showlegend=False,
+        hovertext=hover,hovertemplate='%{hovertext}<extra></extra>')
+    fig.add_shape(type='line',x0=0,x1=0,y0=0,y1=1,yref='paper',line=dict(color='#87939f',width=1.2),layer='below')
+    fig.update_layout(title=dict(text=coat+'｜各異常項目改善成效（%）'+suffix,x=.5,y=.98,yanchor='top',font=dict(size=15)),
+        template='plotly_white',height=max(235,34*len(data)+105),margin=dict(l=35,r=45,t=49,b=56),
+        font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=12),showlegend=False,bargap=.42)
+    fig.update_xaxes(range=[lo-span*.22,hi+span*.26],title='相對改善幅度（%）：正值改善／負值惡化',
         ticksuffix='%',automargin=True,zeroline=False)
     fig.update_yaxes(range=[len(data)-.5,-.5],tickmode='array',tickvals=list(range(len(data))),ticktext=labels,
-        automargin=True,showgrid=False,zeroline=False)
+        tickfont=dict(size=12),automargin=True,showgrid=False,zeroline=False)
     return fig
 
 def decision_comparison_pages(go,frame,phases,coat,kind,page_size=None):
     """Same visual factories in PPT; break long plots into readable slides, no missing items."""
     data,_=decision_relative_data(frame,phases)
+    if kind=='relative': data,_=decision_relative_groups(data)
     data=decision_compare_order(data,kind)
     factory=decision_dumbbell_fig if kind=='dumbbell' else decision_delta_fig
-    if page_size is None: page_size=15 if kind=='dumbbell' else 9
+    if page_size is None: page_size=15 if kind=='dumbbell' else 12
     n=len(data); pages=int(np.ceil(n/page_size))
     for j in range(pages):
         suffix=f'（{j+1}/{pages}）' if pages>1 else ''
@@ -3115,9 +3115,20 @@ def decision_quality_charts(st,go,dec,phases,key_prefix='t3_quality',combined=Fa
     decision_show(st,decision_dumbbell_fig(go,strict,phases,label),key_prefix+'_defect')
     st.caption(DECISION_DUMBBELL_NOTE)
     st.markdown('#### 各異常項目改善成效（%）')
-    decision_show(st,decision_delta_fig(go,strict,phases,label),key_prefix+'_delta')
+    relative,excluded_defects=decision_relative_data(strict,phases)
+    changed,other=decision_relative_groups(relative)
+    if not changed.empty:
+        decision_show(st,decision_delta_fig(go,strict,phases,label,data=changed),key_prefix+'_delta')
+    else:
+        st.info('無可計算且有變化的異常項目；新增異常或無變化請查看下方。')
     st.caption(DECISION_RELATIVE_NOTE+' 樣本數差異大時，須搭配各期N及NG次數判讀。')
-    _,excluded_defects=decision_relative_data(strict,phases)
+    if not other.empty:
+        new=other[other['方向'].eq('新增異常')]
+        same=other[other['方向'].eq('無變化')]
+        st.caption(f'另列：新增異常 {len(new)} 項｜無變化 {len(same)} 項。首期未記錄NG不代表真實發生率為零。')
+        with st.expander(f'新增異常／無變化明細（{len(other)}項）'):
+            st.dataframe(decision_relative_other_table(relative,phases),hide_index=True,use_container_width=True)
+            st.caption('新增異常＝首期0%且末期有NG紀錄，無法計算相對變化率；不是0%改善。')
     if not excluded_defects.empty:
         with st.expander('無法比較的異常項目及原因'):
             st.dataframe(excluded_defects,hide_index=True,use_container_width=True)
@@ -3980,6 +3991,9 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
                 chart_slide(typ+'｜'+coat+' 改善前後異常率對比圖',fig,DECISION_DUMBBELL_NOTE)
             for fig in decision_comparison_pages(go,strict,phases,coat,'relative'):
                 chart_slide(typ+'｜'+coat+' 各異常項目改善成效（%）',fig,DECISION_RELATIVE_NOTE)
+            relative,_=decision_relative_data(strict,phases)
+            table(typ+'｜'+coat+' 新增異常／無變化',decision_relative_other_table(relative,phases),
+                '首期0%且末期有NG紀錄列為新增異常，不計相對變化百分比；括號為NG次數／已知試塗。',nrows=8)
             code_label='正面底漆 Front primer' if coat==MAIN_COATS[1] else coat
             codes=dec['色號'][dec['色號']['塗層'].eq(code_label)]
             chart_slide(typ+'｜'+code_label+' 哪些色號需改善？',decision_rate_fig(go,codes,phases,code_label+'｜色號NG率改善前後（依末期排序）',small_n=DECISION_SAMPLE),'＊N<5為少樣本提示，非顯著性檢定；僅單期不判斷改善。',decision_findings(codes,phases))
