@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V40.0'
+APP_VERSION='Task1–4 V41.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -3136,22 +3136,73 @@ def decision_quality_charts(st,go,dec,phases,key_prefix='t3_quality',combined=Fa
             st.dataframe(excluded_defects,hide_index=True,use_container_width=True)
 
 
+def stacked_count_fig(go,labels,series,title,ytitle,suffix,height=435):
+    """Unrotated labels: thick segments at center, thin segments at right
+    with separated callouts. All positive counts remain visible in App/PPT."""
+    x=list(range(len(labels)))
+    matrix=np.array([np.asarray(v,dtype=float) for _,_,v in series])
+    totals=matrix.sum(axis=0)
+    peak=max(1.,float(totals.max()))
+    width=.50
+    gap=peak*.105
+    threshold=peak*.10
+    high=peak*1.24
+    fig=go.Figure()
+    for j,(name,color,values) in enumerate(series):
+        fig.add_bar(x=x,y=matrix[j].tolist(),width=width,name=name,marker_color=color,
+                    customdata=labels,hovertemplate='%{customdata}<br>%{fullData.name}：%{y:.0f}次<extra></extra>')
+    for i,total in enumerate(totals):
+        bottom=0.
+        callouts=[]
+        for j,(name,color,values) in enumerate(series):
+            value=float(matrix[j,i])
+            mid=bottom+value/2
+            bottom+=value
+            if value<=0: continue
+            if value>=threshold:
+                ink='#243746' if color in ('#d69a3d','#a6aeb8') else '#ffffff'
+                fig.add_annotation(x=i,y=mid,text=str(int(value)),showarrow=False,
+                                   xanchor='center',yanchor='middle',textangle=0,
+                                   font=dict(size=14,color=ink))
+            else:
+                callouts.append((mid,value,color))
+        # Callouts occupy a different horizontal lane from centered labels.
+        # Space them in the vertical direction, preserving stack order.
+        last=-gap
+        for mid,value,color in callouts:
+            level=max(mid,last+gap)
+            last=level
+            high=max(high,level+peak*.11)
+            fig.add_shape(type='line',x0=i+width/2,y0=mid,x1=i+.33,y1=level,
+                          xref='x',yref='y',line=dict(color=color,width=1.4))
+            fig.add_annotation(x=i+.35,y=level,text=str(int(value)),showarrow=False,
+                               xanchor='left',yanchor='middle',textangle=0,
+                               font=dict(size=14,color='#203344'))
+        if total>0:
+            fig.add_annotation(x=i,y=float(total)+peak*.045,text=f'<b>{int(total)}{suffix}</b>',
+                               showarrow=False,xanchor='center',yanchor='middle',
+                               textangle=0,font=dict(size=14,color='#203344'))
+    fig.update_layout(title=dict(text=title,x=.5),barmode='stack',template='plotly_white',
+                      height=height,margin=dict(l=62,r=52,t=100,b=70),
+                      legend=dict(orientation='h',x=.5,xanchor='center',y=1.07,yanchor='bottom'),
+                      font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
+    fig.update_xaxes(tickmode='array',tickvals=x,ticktext=labels,
+                     range=[-.53,len(x)-.15],fixedrange=True)
+    fig.update_yaxes(title=ytitle,range=[0,high],tickformat='d')
+    return fig
+
+
 def decision_work_fig(go,frame,phases,coats=None):
     coats=MAIN_COATS if coats is None else coats
     h=frame[frame['塗層'].isin(coats)]
     if h.empty or not h['相關試塗'].gt(0).any(): return None
     order=[(coat,ph) for coat in coats for ph in phases]
     h=h.set_index(['塗層','改善階段']).reindex(order)
-    x=[coat.split()[0]+'｜'+ph for coat,ph in order]
-    fig=go.Figure()
-    for field,color in zip(DECISION_GROUPS,DECISION_COLORS):
-        y=h[field].fillna(0)
-        fig.add_bar(x=x,y=y,name=field,marker_color=color,text=[str(int(v)) if v else '' for v in y],textposition='inside',hovertemplate='%{x}<br>%{fullData.name}：%{y}次<extra></extra>')
-    maxv=h['相關試塗'].max()
-    fig.add_scatter(x=x,y=h['相關試塗'],text=[f'{int(v)}次' if pd.notna(v) and v else '' for v in h['相關試塗']],mode='text',textposition='top center',showlegend=False,hoverinfo='skip',cliponaxis=False)
-    fig.update_layout(title=dict(text=('面漆／底漆' if len(coats)>1 else coats[0])+'｜異常與改善試塗負荷',x=.5),barmode='stack',template='plotly_white',height=435,margin=dict(l=55,r=30,t=115,b=85),legend=dict(orientation='h',x=.5,xanchor='center',y=1.12,yanchor='bottom'),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
-    fig.update_yaxes(title='試塗次數（次）',range=[0,max(1,maxv*1.22)],tickformat='d')
-    return fig
+    labels=[coat.split()[0]+'｜'+ph for coat,ph in order]
+    series=[(field,color,h[field].fillna(0).tolist()) for field,color in zip(DECISION_GROUPS,DECISION_COLORS)]
+    return stacked_count_fig(go,labels,series,
+        ('面漆／底漆' if len(coats)>1 else coats[0])+'｜異常與改善試塗負荷',
+        '試塗次數（次）','次')
 
 def decision_show(st,fig,key):
     if fig is not None: st.plotly_chart(fig,use_container_width=True,key=key,config={'displaylogo':False,'toImageButtonOptions':{'format':'png','scale':2,'filename':key}})
@@ -3165,15 +3216,9 @@ def decision_findings(frame,phases,limit=3):
 def combined_source_fig(go,h,phases,coat):
     if h.empty: return None
     q=h.groupby('改善階段')[['試塗次數','生產次數']].sum().reindex(phases,fill_value=0)
-    fig=go.Figure()
-    for col,color in [('試塗次數','#397fbe'),('生產次數','#32978c')]:
-        v=q[col]; fig.add_bar(x=phases,y=v,name=col,marker_color=color,text=[str(int(x)) if x else '' for x in v],textposition='inside')
-    tot=q.sum(axis=1)
-    fig.add_scatter(x=phases,y=tot,mode='text',text=[f'{int(v)}項次' for v in tot],textposition='top center',showlegend=False,hoverinfo='skip',cliponaxis=False)
-    fig.update_layout(title=dict(text=coat+'｜試塗與生產異常項次',x=.5),template='plotly_white',barmode='stack',height=360,margin=dict(t=95,l=50,r=30,b=55),legend=dict(orientation='h',x=.5,xanchor='center',y=1.05,yanchor='bottom'),font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial'))
-    fig.update_yaxes(title='記錄項次（次）',range=[0,max(1,tot.max()*1.22)],tickformat='d')
-    return fig
-
+    series=[(col,color,q[col].tolist()) for col,color in [('試塗次數','#397fbe'),('生產次數','#32978c')]]
+    return stacked_count_fig(go,list(phases),series,coat+'｜試塗與生產異常項次',
+                             '記錄項次（次）','項次')
 
 def phase_metric_fig(go,frame,phases,metric,title,percent=False):
     f=frame.set_index('改善階段').reindex(phases)
