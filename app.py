@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V39.0'
+APP_VERSION='Task1–4 V40.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -3977,33 +3977,52 @@ def ppt_style_figure(go,fig):
     if is_dumbbell:
         f.layout.margin.t=80
         f.layout.xaxis2.update(visible=False)
+    # Monthly 2-axis chart must keep the whole date range on one slide.
+    # Adapt labels to the actual number of slots, rather than enlarging
+    # every monthly label to the generic 17–18 px export size.
+    y2=getattr(f.layout,'yaxis2',None)
+    if y2 is not None and y2.overlaying=='y' and f.layout.xaxis.tickmode=='array':
+        n=len(f.layout.xaxis.tickvals) if f.layout.xaxis.tickvals is not None else 0
+        dense=n>16
+        month_font=max(10,min(17,int(360/max(n,1)))) if dense else 17
+        value_font=max(10,min(16,int(340/max(n,1)))) if dense else 17
+        f.update_layout(margin=dict(l=66,r=80,t=65,b=105),
+                        uniformtext=dict(minsize=value_font,mode='show'))
+        f.update_xaxes(tickfont=dict(size=month_font),tickangle=-55 if dense else -45)
+        f.update_yaxes(tickfont=dict(size=16),title_font=dict(size=17))
+        for tr in f.data:
+            if tr.type=='bar' and tr.text is not None:
+                tr.textfont.update(size=value_font)
+                tr.outsidetextfont.update(size=value_font,color='#397fbe')
+                tr.textangle=-55 if dense else 0
+        for ann in f.layout.annotations:
+            if ann.yref=='y2':
+                ann.font.update(size=value_font)
+                ann.textangle=-55 if dense else 0
+                ann.yanchor='bottom'
+                ann.yshift=8 if dense else 6
+                # Separate annotations from the adjacent count label if
+                # their normalized heights are similar.
+                count=next((float(v) for tr in f.data if tr.type=='bar' and tr.yaxis=='y'
+                            for x,v in zip(tr.x,tr.y) if abs(float(x)-(float(ann.x)-.4))<.001),None)
+                if count is not None and abs(count/float(f.layout.yaxis.range[1])-float(ann.y)/float(f.layout.yaxis2.range[1]))<.10:
+                    ann.yshift+=13
+            elif ann.yref=='paper':
+                ann.font.update(size=15)
+        # Extra headroom for rotated labels, while retaining full-phase means.
+        f.layout.yaxis.range=[0,float(f.layout.yaxis.range[1])*1.08]
+        f.layout.yaxis2.range=[0,float(f.layout.yaxis2.range[1])*1.08]
     return f
 
-def ppt_monthly_pages(go,combined,phases,scope,order_type,page_size=12):
+def ppt_monthly_pages(go,combined,phases,scope,order_type):
+    # One full chronological chart per scope, without slicing months.
     d=combined[combined['範圍'].eq(scope)&combined['改善階段'].isin(phases)].copy()
     if d.empty: return
     d['_phase_order']=d['改善階段'].map({p:i for i,p in enumerate(phases)})
     d=d.sort_values(['月份','_phase_order'],kind='stable').reset_index(drop=True)
-    full=monthly_combined_fig(go,d,phases,scope,order_type,DOWNTIME_TOTAL,False)
-    if full is None: return
-    means=d.groupby('改善階段')['試塗次數'].mean()
-    for offset in range(0,len(d),page_size):
-        chunk=d.iloc[offset:offset+page_size].reset_index(drop=True)
-        fig=monthly_combined_fig(go,chunk,phases,scope,order_type,DOWNTIME_TOTAL,False)
-        if fig is None: continue
-        fig.update_layout(yaxis_range=full.layout.yaxis.range,yaxis2_range=full.layout.yaxis2.range)
-        # Phase averages remain calculated from the entire selected phase,
-        # not the page subset. Keep comparing on the full-chart scales.
-        for sh in fig.layout.shapes:
-            if sh.type=='line' and sh.yref=='y':
-                idx=max(0,min(len(chunk)-1,int(round((float(sh.x0)+float(sh.x1))/2))))
-                avg=means.get(chunk.iloc[idx]['改善階段'],np.nan)
-                if pd.notna(avg): sh.y0=sh.y1=float(avg)
-        for ann in fig.layout.annotations:
-            # Separate the two series' data labels on narrow monthly slots.
-            if ann.yref=='y2': ann.yshift=max(22,int(ann.yshift or 0))
-        caption=f'{chunk.iloc[0]["月份"]}–{chunk.iloc[-1]["月份"]}'
-        yield caption,fig
+    fig=monthly_combined_fig(go,d,phases,scope,order_type,DOWNTIME_TOTAL,False)
+    if fig is None: return
+    yield f'{d.iloc[0]["月份"]}–{d.iloc[-1]["月份"]}',fig
 
 def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_layers=True,mode=COMBINED_MODES[0],include_trial_pareto=True):
     # Production notes have no reliable order-type field, so must not be
@@ -4079,7 +4098,7 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
     def monthly(scope,eff):
         for span,fig in ppt_monthly_pages(go,eff['Task2_月別試塗與停機'],phases,scope,NORMAL):
             chart_slide(scope+'｜月別試塗與停機 '+span,fig,
-                '藍柱：試塗次數；橙柱：停機分鐘。分頁共用同一尺度；虛線為完整階段月均試塗次數。')
+                '藍柱：試塗次數；橙柱：停機分鐘。全部月份同圖比較；虛線為各階段月均試塗次數。')
     # Cover and comparable sample context.
     sl=prs.slides.add_slide(prs.slide_layouts[6]); rect(sl,0,0,13.333,.17,blue)
     txt(sl,.7,1.02,11.9,.8,'43CP PVF 一般訂單改善成效',34,bold=True)
@@ -4093,6 +4112,11 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
     unit_note='相對變化＝（末期－首期）÷首期×100%；首期0或資料不足顯示—。'
     summary_note='平均停機以有效配對計算；配對量與總量不同才另列。NG率括號為NG／已知結果。相對變化以首期為基準，次數僅為樣本量。'
     table('一般訂單｜改善成效總覽',ppt_overview_table(over,dec,phases),summary_note)
+    all_coats=dec['總覽'][dec['總覽']['塗層'].isin(MAIN_COATS)]
+    chart_slide('改善前後｜面漆與底漆試塗負荷',
+        decision_rate_fig(go,all_coats,phases,'面漆／底漆｜異常相關試塗率',
+            metric='相關試塗率 (%)',count='相關試塗',denom='已知試塗'),
+        '相關試塗含NG及改善目的的OK；括號為相關試塗次數／全部已知試塗次數。各塗層可重疊，非實際NG率。')
     if include_monthly: monthly(MONTHLY_SCOPE_ALL,eff)
     pmode='當次異常依據且NG' if mode==COMBINED_MODES[1] else '相關試塗次數'
     pp=pareto_tables(stq,phases)
@@ -4102,11 +4126,9 @@ def pvf_ppt_report(g,tq,phases,windows,prod=None,include_monthly=True,month_laye
         layer=eff['Task2_塗層效率'][eff['Task2_塗層效率']['塗層'].eq(coat)]
         # Aggregate NG rates and k/N already appear in the executive summary.
         # Only layer-specific supplemental efficiency metrics belong here.
-        table(coat+'｜補充試塗效率',pd.concat([
-            ppt_metric_table(overview,phases,[('異常相關試塗率','相關試塗率 (%)','%')]),
-            ppt_metric_table(layer,phases,[('每次關聯平均停機','關聯平均停機 (min/次)',' min/次')])
-            ],ignore_index=True),
-            '相關試塗含改善目的；停機為關聯案件整筆時間÷有效配對試塗次數，兩層不可加總。'+unit_note)
+        table(coat+'｜補充試塗效率',
+            ppt_metric_table(layer,phases,[('每次關聯平均停機','關聯平均停機 (min/次)',' min/次')]),
+            '停機為關聯案件整筆時間÷有效配對試塗次數，兩層不可加總。'+unit_note)
         if include_monthly and month_layers: monthly(coat,eff)
         # Outcome/repair composition is new evidence, not just a repeat of
         # the overall rate. Omit a chart with only one nonzero component.
@@ -4176,7 +4198,7 @@ def report_view(st,g,tq,phases,windows,prod):
         st.warning('選定期間內無一般訂單試塗資料。'); return
     include_monthly=st.checkbox('包含整體及面漆／底漆月別試塗與停機圖',True,key='report_month_v38')
     mode=st.radio('Pareto試塗計數方式',COMBINED_MODES,horizontal=True,key='report_mode')
-    st.caption('精簡報告：相同KPI不重複繪圖；各異常率與改善幅度合併一圖，Pareto僅在圖中文字過密時附序號明細。高解析PNG（4800×2240）；表格可編輯。')
+    st.caption('精簡報告：新增面漆／底漆試塗負荷比較；各範圍月別試塗與停機圖完整呈現於單一投影片，不拆頁。各異常率與改善幅度合併一圖。高解析PNG（4800×2240）；表格可編輯。')
     sig=hashlib.sha256((APP_VERSION+str(windows)+str(include_monthly)+mode+sub.to_json(date_format='iso',force_ascii=False)+stq['逐次異常明細'].to_json(date_format='iso',force_ascii=False)+stq['已定位異常來源'].to_json(date_format='iso',force_ascii=False)).encode()).hexdigest()
     if st.button('產生一般訂單 PPT 改善成效簡報',type='primary'):
         try:
