@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–5 V42.0'
+APP_VERSION='Task1–5 V43.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -4263,7 +4263,7 @@ TASK5_CUTOFF=dt.date(2024,8,30)
 TASK5_TARGETS=('針孔','凹點')
 TASK5_SCOPE='一般＋多PASS'
 TASK5_RULE='歷史多PASS補列（依確認規則，非當次NG證據）'
-TASK5_NOTE='2024/08/30（含）前，多PASS每一已知試塗補列針孔、凹點各1次；若同次已記錄同項則不重複。2024/08/31起僅採既有試塗紀錄。補列屬歷史處理原因，非獨立缺陷檢驗或當次NG證據。'
+TASK5_NOTE='2024/08/30（含）前，多PASS每一已知試塗補列針孔、凹點各1次；若同次已記錄同項則不重複。2024/08/31起僅採既有試塗紀錄。新增補列依表面缺陷分析假設歸入面漆 Topcoat（非原始塗層證據）；非獨立缺陷檢驗或當次NG證據。'
 
 def task5_default_windows(lo,hi):
     return [(min(lo,TASK5_CUTOFF),TASK5_CUTOFF),
@@ -4276,7 +4276,7 @@ def task5_item(value):
 def task5_data(g,tq,phases):
     """One physical trial key in denominator; one trial×item in numerator.
     Preserve the original order type and outcome, including OK/unknown.
-    No new trials, no assignment of historical reasons to an unverified coat."""
+    No new trials. Task 5 alone assigns added historical surface items to Topcoat, explicitly as an analytical assumption."""
     ev=g[g['訂單類型'].isin([NORMAL,MULTI])].drop_duplicates('事件編號')
     b=tq['逐次異常明細'].copy().drop_duplicates(TRIAL_KEY)
     b=b[b['事件編號'].isin(ev['事件編號'])&b['改善階段'].isin(phases)].copy()
@@ -4285,7 +4285,7 @@ def task5_data(g,tq,phases):
     eligible=b['訂單類型'].eq(MULTI)&dates.le(pd.Timestamp(TASK5_CUTOFF))
     b['歷史多PASS規則命中']=eligible
     f=tq['已定位異常來源'].copy()
-    fields=TRIAL_KEY+['異常項目','來源','原始塗層','判定依據','歷史規則命中']
+    fields=TRIAL_KEY+['異常項目','來源','原始塗層','分析塗層','判定依據','歷史規則命中']
     existing={}
     keys=set(b[TRIAL_KEY].itertuples(index=False,name=None))
     valid=set(b.loc[eligible,TRIAL_KEY].itertuples(index=False,name=None))
@@ -4310,6 +4310,9 @@ def task5_data(g,tq,phases):
     records=[]
     for rec in existing.values():
         row=dict(rec)
+        # Original classifications remain unchanged. Only added historical
+        # surface items are assigned to Topcoat in Task 5; not to Primer.
+        row['分析塗層']='面漆' if row['來源']==TASK5_RULE else '；'.join(row['原始塗層'])
         for col in ['原始塗層','判定依據']: row[col]='；'.join(row[col])
         records.append(row)
     hits=pd.DataFrame(records,columns=fields).merge(
@@ -4317,7 +4320,7 @@ def task5_data(g,tq,phases):
         on=TRIAL_KEY,how='inner',validate='many_to_one')
     hits=hits.sort_values([DATE,*TRIAL_KEY,'異常項目']).reset_index(drop=True)
     items=sorted(set(hits['異常項目'])|set(TASK5_TARGETS))
-    summary=[]; rates=[]; key_rates=[]; pareto=[]
+    summary=[]; rates=[]; key_rates=[]; layer_rates=[]; pareto=[]
     def ntr(d): return len(d[TRIAL_KEY].drop_duplicates())
     def rate(k,n): return 100*k/n if n else np.nan
     for ph in phases:
@@ -4337,6 +4340,15 @@ def task5_data(g,tq,phases):
              '可配對試塗次數':paired,'可配對停機 (min)':minutes,'平均停機 (min/次)':avg})
         for name,k in [('任一異常相關',related),('針孔或凹點相關',targetn)]:
             key_rates.append({'項目':name,'改善階段':ph,'相關次數':k,'已知總試塗次數':n,'相關試塗率 (%)':rate(k,n)})
+        # A trial may involve both coats; each layer is a unique-trial union.
+        # Never infer the primer from a generic/unresolved or back-side label.
+        for label in MAIN_COATS:
+            layers=set(TRIAL_LAYERS[label])
+            matched=hs[hs['分析塗層'].map(lambda v:bool(layers.intersection(str(v).split('；')))).astype(bool)]
+            k=ntr(matched)
+            layer_rates.append({'項目':label,'改善階段':ph,'相關次數':k,'已知總試塗次數':n,
+                '相關試塗率 (%)':rate(k,n),
+                '歷史補列相關試塗次數':ntr(matched[matched['來源'].eq(TASK5_RULE)])})
         for name in items:
             h=hs[hs['異常項目'].eq(name)]; k=len(h)
             rates.append({'項目':name,'改善階段':ph,'相關次數':k,'已知總試塗次數':n,
@@ -4351,7 +4363,7 @@ def task5_data(g,tq,phases):
             counts['改善階段']=ph
             pareto.append(counts)
     return {'試塗':b,'異常明細':hits,'總覽':pd.DataFrame(summary),
-            '重點率':pd.DataFrame(key_rates),'各項率':pd.DataFrame(rates),
+            '重點率':pd.DataFrame(key_rates),'塗層率':pd.DataFrame(layer_rates),'各項率':pd.DataFrame(rates),
             'Pareto':pd.concat(pareto,ignore_index=True) if pareto else pd.DataFrame(columns=['異常項目','次數','占比 (%)','累積占比 (%)','改善階段'])}
 
 def task5_compare(frame,phases):
@@ -4394,7 +4406,7 @@ def task5_view(st,go,g,tq,phases):
     if tq['逐次異常明細'].empty:
         st.info('期間內無已知試塗次數；請先於Task 1核對。'); return
     d=task5_data(g,tq,phases)
-    summary=d['總覽']; key=d['重點率']; rate=d['各項率']; p=d['Pareto']
+    summary=d['總覽']; key=d['重點率']; layers=d['塗層率']; rate=d['各項率']; p=d['Pareto']
     st.subheader('整體改善成效')
     # Transpose for compact, readable comparison rather than a wide data grid.
     fields=['實際已知試塗次數','一般訂單試塗','多PASS試塗','歷史規則命中試塗','新增補列異常項次',
@@ -4406,10 +4418,11 @@ def task5_view(st,go,g,tq,phases):
                      for field,v in zip(compact['指標'],compact[ph])]
     st.dataframe(compact,hide_index=True,use_container_width=True)
     st.caption('總試塗分母＝一般訂單＋多PASS已知實際試塗次數；同次處理兩種缺陷，分母仍為1次。停機平均使用有效配對時間與試塗次數。')
-    decision_show(st,task5_rate_fig(go,key,phases,'改善前後｜整體及針孔／凹點相關試塗率',
-        ['任一異常相關','針孔或凹點相關']),'t5_key_rates')
-    st.dataframe(task5_compare(key,phases).round(2),hide_index=True,use_container_width=True)
-    st.caption('相關試塗率包含異常處理目的與歷史補列，不等於實際NG率；末期未記錄不代表已證實零缺陷。')
+    st.subheader('改善前後｜面漆與底漆試塗負荷')
+    decision_show(st,task5_rate_fig(go,layers,phases,'面漆／底漆｜異常相關試塗率',MAIN_COATS),'t5_layer_rates')
+    layer_compare=task5_compare(layers,phases).rename(columns={'異常項目':'塗層'})
+    st.dataframe(layer_compare.round(2),hide_index=True,use_container_width=True)
+    st.caption('各層分子＝該層相關的去重試塗次數；分母＝當期一般＋多PASS全部已知試塗次數。同次多項同層只計一次，兩層可重疊；背面底漆與未定位層別不納入本圖。相關率非實際NG率。新增歷史針孔、凹點補列歸面漆。')
     st.subheader('異常項目 Pareto｜改善前後')
     for ph in phases:
         h=p[p['改善階段'].eq(ph)]
@@ -4426,9 +4439,9 @@ def task5_view(st,go,g,tq,phases):
         st.dataframe(d['異常明細'],hide_index=True,use_container_width=True,
             column_config={DATE:st.column_config.DatetimeColumn(format='YYYY-MM-DD')})
         st.dataframe(rate.round(2),hide_index=True,use_container_width=True)
-        st.caption('歷史規則命中但已有同項紀錄者不另增一筆；補列不指定塗層。原試塗結果及訂單類型不變。')
+        st.caption('歷史規則命中但已有同項紀錄者不另增一筆；新增補列僅在Task 5分析塗層歸面漆，原始塗層仍為未指定。原試塗結果及訂單類型不變。')
     st.download_button('下載 Task 5 綜合改善分析 Excel',excel_bytes({
-        '總覽':summary,'重點改善比較':task5_compare(key,phases),'各異常改善比較':compare,
+        '總覽':summary,'面漆底漆改善比較':layer_compare,'塗層試塗率':layers,'重點改善比較':task5_compare(key,phases),'各異常改善比較':compare,
         '各異常試塗率':rate,'Pareto':p,'異常明細':d['異常明細'],
         '逐次試塗核對':d['試塗'],'統計規則':pd.DataFrame({'規則':[TASK5_NOTE]})}),
         '43CP_PVF_Task5_綜合改善分析.xlsx',key='t5_excel')
