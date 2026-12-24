@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–5 V43.0'
+APP_VERSION='Task1–5 V45.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -4400,13 +4400,169 @@ def task5_rate_fig(go,frame,phases,title,items):
     fig.update_yaxes(categoryorder='array',categoryarray=items[::-1],automargin=True)
     return fig
 
-def task5_view(st,go,g,tq,phases):
+def task5_layer_item_rates(d,phases):
+    """Same Task 5 denominator across layers; unique trial/defect within layer."""
+    h=d['異常明細']; b=d['試塗']; rows=[]
+    for coat in MAIN_COATS:
+        layer=set(TRIAL_LAYERS[coat])
+        q=h[h['分析塗層'].map(lambda v:bool(layer.intersection(str(v).split('；')))).astype(bool)]
+        for ph in phases:
+            n=len(b[b['改善階段'].eq(ph)])
+            sub=q[q['改善階段'].eq(ph)]
+            for item in sorted(q['異常項目'].unique()):
+                a=sub[sub['異常項目'].eq(item)].drop_duplicates(TRIAL_KEY)
+                k=len(a)
+                rows.append({'塗層':coat,'項目':item,'改善階段':ph,'相關次數':k,
+                    '已知總試塗次數':n,'相關試塗率 (%)':100*k/n if n else np.nan,
+                    '歷史補列次數':int(a['來源'].eq(TASK5_RULE).sum())})
+    return pd.DataFrame(rows,columns=['塗層','項目','改善階段','相關次數','已知總試塗次數','相關試塗率 (%)','歷史補列次數'])
+
+def task5_comparison_data(frame,phases):
+    # Reuse chart geometry only; these are related-trial rates, NOT NG rates.
+    adapted=frame.rename(columns={'相關次數':'當次異常NG','已知總試塗次數':'結果已知',
+                                  '相關試塗率 (%)':'當次異常NG率 (%)'})
+    return decision_relative_data(adapted,phases)
+
+def task5_comparison_fig(go,frame,phases,coat,kind,data=None,suffix=''):
+    if data is None: data,_=task5_comparison_data(frame,phases)
+    if kind=='dumbbell':
+        fig=decision_dumbbell_fig(go,frame,phases,coat,data=data,suffix=suffix)
+        if fig is not None:
+            fig.update_layout(title_text=coat+'｜改善前後異常相關試塗率對比'+suffix)
+            # Explicitly target the primary x axis; xaxis2 is the fixed label column.
+            fig.layout.xaxis.title.text='相關試塗率 (%)'
+    else:
+        fig=decision_delta_fig(go,frame,phases,coat,data=data,suffix=suffix)
+        if fig is not None:
+            # Labels are horizontal and the signed value is relative, not a percentage-point difference.
+            fig.update_traces(textangle=0,selector=dict(type='bar'))
+    return fig
+
+def task5_compare_pages(go,frame,phases,coat,kind,max_rows=12):
+    data,_=task5_comparison_data(frame,phases)
+    if kind=='relative': data,_=decision_relative_groups(data)
+    data=decision_compare_order(data,kind)
+    total=int(np.ceil(len(data)/max_rows))
+    for i in range(total):
+        suffix=f'（{i+1}/{total}）' if total>1 else ''
+        fig=task5_comparison_fig(go,frame,phases,coat,kind,data.iloc[i*max_rows:(i+1)*max_rows],suffix)
+        if fig is not None: yield suffix,fig
+
+def task5_monthly_data(g,tq,phases):
+    # No synthetic trials or durations: original physical counts and stop records.
+    counts=monthly_trial_counts(tq,phases)
+    downtime=monthly_downtime(g,tq,phases)
+    monthly=monthly_combined_data(counts,downtime,phases)
+    return monthly[monthly['範圍'].eq(MONTHLY_SCOPE_ALL)].copy()
+
+def task5_monthly_fig(go,monthly,phases):
+    fig=monthly_combined_fig(go,monthly,phases,MONTHLY_SCOPE_ALL,'',DOWNTIME_TOTAL,False)
+    if fig is not None: fig.update_layout(title_text='月別試塗次數與停機時間')
+    return fig
+
+def task5_pareto_fig(go,p,phase):
+    h=p[p['改善階段'].eq(phase)]
+    fig=coating_pareto_fig(go,h,TASK5_SCOPE,phase,'相關試塗項次')
+    if fig is not None: fig.update_layout(title_text=f'{phase}｜異常 Pareto（{int(h["次數"].sum())} 項次）')
+    return fig
+
+def task5_ppt_report(d,layer_items,monthly,phases,windows):
+    """Independent Task 5 export with the same Plotly figures as the App."""
+    from pptx import Presentation
+    from pptx.util import Inches,Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import PP_ALIGN,MSO_ANCHOR
+    from PIL import Image
+    import plotly.graph_objects as go
+    prs=Presentation(); prs.slide_width=Inches(13.333); prs.slide_height=Inches(7.5)
+    prs._element.set('autoCompressPictures','0')
+    navy='203344'; blue='397FBE'; gray='64748B'
+    def txt(sl,x,y,w,h,text,size=15,color=navy,bold=False):
+        sh=sl.shapes.add_textbox(Inches(x),Inches(y),Inches(w),Inches(h))
+        tf=sh.text_frame; tf.clear(); tf.word_wrap=True
+        tf.margin_left=tf.margin_right=Inches(.025); tf.margin_top=tf.margin_bottom=Inches(.01)
+        p=tf.paragraphs[0]; p.text=str(text); p.font.name='Microsoft JhengHei'; p.font.size=Pt(size)
+        p.font.bold=bold; p.font.color.rgb=RGBColor.from_string(color)
+        return sh
+    def slide(title,note=''):
+        sl=prs.slides.add_slide(prs.slide_layouts[6])
+        rect=sl.shapes.add_shape(MSO_SHAPE.RECTANGLE,Inches(.42),Inches(.32),Inches(.08),Inches(.54))
+        rect.fill.solid();rect.fill.fore_color.rgb=RGBColor.from_string(blue);rect.line.fill.background()
+        txt(sl,.62,.25,12.1,.70,title,25,bold=True)
+        txt(sl,.48,6.94,11.7,.50,note,10,gray)
+        txt(sl,12.31,6.96,.50,.35,str(len(prs.slides)),10,gray)
+        return sl
+    def chart(title,fig,note=''):
+        if fig is None:return
+        sl=slide(title,note)
+        styled=ppt_style_figure(go,fig)
+        # Dense Pareto tick names need their full margin and smaller horizontal spacing.
+        if 'Pareto' in title:
+            n=len(styled.layout.xaxis.tickvals) if styled.layout.xaxis.tickvals is not None else 0
+            if n>10:
+                styled.update_xaxes(tickfont=dict(size=max(10,min(15,170//n))),tickangle=-45)
+        try: png=styled.to_image(format='png',width=PPT_CHART_WIDTH,height=PPT_CHART_HEIGHT,scale=PPT_CHART_SCALE)
+        except Exception as ex: raise RuntimeError('Plotly 高解析圖表輸出失敗；請確認 plotly、kaleido、Chrome 及中文字型。'+str(ex)) from ex
+        iw,ih=Image.open(io.BytesIO(png)).size; x,y,w,h=.48,1.05,12.37,5.78; scale=min(w/iw,h/ih)
+        sl.shapes.add_picture(io.BytesIO(png),Inches(x+(w-iw*scale)/2),Inches(y+(h-ih*scale)/2),width=Inches(iw*scale),height=Inches(ih*scale))
+    def table(title,frame,note=''):
+        if frame.empty:return
+        for offset in range(0,len(frame),7):
+            q=frame.iloc[offset:offset+7]; sl=slide(title+(f'（{offset//7+1}）' if len(frame)>7 else ''),note)
+            tb=sl.shapes.add_table(len(q)+1,len(q.columns),Inches(.5),Inches(1.22),
+                Inches(12.3),Inches(min(5.4,.65*(len(q)+1)))).table
+            first=4.4;tb.columns[0].width=Inches(first)
+            for j in range(1,len(q.columns)):tb.columns[j].width=Inches((12.3-first)/(len(q.columns)-1))
+            for i,values in enumerate([list(q.columns),*list(q.itertuples(index=False,name=None))]):
+                for j,v in enumerate(values):
+                    c=tb.cell(i,j);c.text=fmt(v);c.margin_left=c.margin_right=Inches(.07);c.margin_top=c.margin_bottom=Inches(.04)
+                    c.vertical_anchor=MSO_ANCHOR.MIDDLE;c.fill.solid()
+                    c.fill.fore_color.rgb=RGBColor.from_string(navy if i==0 else 'EFF3F6' if i%2 else 'FFFFFF')
+                    for p in c.text_frame.paragraphs:
+                        p.font.name='Microsoft JhengHei';p.font.size=Pt(16 if len(q.columns)<=4 else 13)
+                        p.font.color.rgb=RGBColor.from_string('FFFFFF' if i==0 else navy);p.font.bold=i==0
+                        p.alignment=PP_ALIGN.LEFT if j==0 else PP_ALIGN.CENTER
+    sl=prs.slides.add_slide(prs.slide_layouts[6])
+    txt(sl,.75,1.12,11.8,.83,'43CP PVF 綜合改善成效',34,bold=True)
+    txt(sl,.75,2.07,11.8,.58,'Task 5｜試塗效率與塗層品質',22,gray)
+    for i,(ph,(a,b)) in enumerate(zip(phases,windows)):
+        txt(sl,.77,3.03+i*.5,11.7,.46,f'{ph}：{a:%Y/%m/%d} – {b:%Y/%m/%d}',19)
+    txt(sl,.77,4.42,11.7,1.55,TASK5_NOTE,16,gray)
+    fields=['實際已知試塗次數','歷史規則命中試塗','新增補列異常項次','試塗次數待確認案件',
+            '可配對試塗次數','可配對停機 (min)','平均停機 (min/次)']
+    summary=d['總覽'].set_index('改善階段').reindex(phases)[fields].T.reset_index().rename(columns={'index':'指標'})
+    for ph in phases:
+        summary[ph]=[('—' if pd.isna(v) else f'{v:.2f}' if name=='平均停機 (min/次)' else f'{v:g}') for name,v in zip(summary['指標'],summary[ph])]
+    table('試塗效率｜改善前後',summary,'平均停機＝有效配對停機分鐘／有效配對實際試塗次數；補列異常不增加試塗或停機。')
+    chart('面漆與底漆試塗負荷',task5_rate_fig(go,d['塗層率'],phases,'面漆／底漆｜異常相關試塗率',MAIN_COATS),
+          '分母＝各期間全部已知試塗次數；同次同層只計一次，兩層可重疊。歷史補列歸面漆，非實際NG率。')
+    chart('月別試塗次數與停機時間',task5_monthly_fig(go,monthly,phases),
+          '藍柱＝實際試塗次數；橙柱＝總停機時間（min）；虛線＝各階段月均試塗次數。缺漏不補0。')
+    for ph in phases:
+        chart(ph+'｜異常 Pareto',task5_pareto_fig(go,d['Pareto'],ph),
+              '分母＝當期異常項次總和；同次同異常只計一次。占比非NG率，補列依歷史規則。')
+    for coat in MAIN_COATS:
+        q=layer_items[layer_items['塗層'].eq(coat)]
+        for suffix,fig in task5_compare_pages(go,q,phases,coat,'dumbbell'):
+            chart(coat+'｜改善前後異常率對比'+suffix,fig,
+                  '已知試塗為分母；空心點＝改善前，實心點＝改善後；綠線下降、紅線上升。相關率非NG率。')
+        for suffix,fig in task5_compare_pages(go,q,phases,coat,'relative'):
+            chart(coat+'｜各異常項目改善成效（%）'+suffix,fig,
+                  '（改善前相關率－改善後相關率）／改善前相關率×100%；首期0%無法算相對變化；新項與不變見對比圖。')
+        _,excluded=task5_comparison_data(q,phases)
+        if not excluded.empty:table(coat+'｜無法比較項目',excluded,'無有效分母，不將缺少資料視為0%。')
+    out=io.BytesIO();prs.save(out);return out.getvalue()
+
+
+def task5_view(st,go,g,tq,phases,windows):
     st.header('Task 5｜一般＋多PASS 綜合改善成效')
     st.caption(TASK5_NOTE)
     if tq['逐次異常明細'].empty:
         st.info('期間內無已知試塗次數；請先於Task 1核對。'); return
     d=task5_data(g,tq,phases)
     summary=d['總覽']; key=d['重點率']; layers=d['塗層率']; rate=d['各項率']; p=d['Pareto']
+    layer_items=task5_layer_item_rates(d,phases); monthly=task5_monthly_data(g,tq,phases)
     st.subheader('整體改善成效')
     # Transpose for compact, readable comparison rather than a wide data grid.
     fields=['實際已知試塗次數','一般訂單試塗','多PASS試塗','歷史規則命中試塗','新增補列異常項次',
@@ -4423,10 +4579,12 @@ def task5_view(st,go,g,tq,phases):
     layer_compare=task5_compare(layers,phases).rename(columns={'異常項目':'塗層'})
     st.dataframe(layer_compare.round(2),hide_index=True,use_container_width=True)
     st.caption('各層分子＝該層相關的去重試塗次數；分母＝當期一般＋多PASS全部已知試塗次數。同次多項同層只計一次，兩層可重疊；背面底漆與未定位層別不納入本圖。相關率非實際NG率。新增歷史針孔、凹點補列歸面漆。')
+    st.subheader('月別試塗次數與停機時間')
+    decision_show(st,task5_monthly_fig(go,monthly,phases),'t5_monthly')
+    st.caption('藍柱＝實際試塗次數；橙柱＝總停機時間（min）；虛線＝各階段月均試塗次數。缺漏不補0；補列不增加試塗次數或停機。')
     st.subheader('異常項目 Pareto｜改善前後')
     for ph in phases:
-        h=p[p['改善階段'].eq(ph)]
-        decision_show(st,coating_pareto_fig(go,h,TASK5_SCOPE,ph,'相關試塗項次'),'t5_pareto_'+ph)
+        decision_show(st,task5_pareto_fig(go,p,ph),'t5_pareto_'+ph)
     st.caption('Pareto分母為異常項次總和，不是試塗總次數；同一次可有不同項目，同項只計一次。各階段累積比例為100%。')
     st.subheader('各異常項目改善前後｜以實際試塗為分母')
     rank=rate.groupby('項目')['相關試塗率 (%)'].max().sort_values(ascending=False)
@@ -4435,6 +4593,17 @@ def task5_view(st,go,g,tq,phases):
     compare=task5_compare(rate,phases)
     st.dataframe(compare.round(2),hide_index=True,use_container_width=True)
     st.caption('圖固定保留針孔、凹點，其餘依兩期最高相關率選前10項；完整項目與相對下降見表。樣本量差異及歷史補列規則須納入判讀。')
+    st.subheader('改善成效｜面漆與底漆各異常項目')
+    coat=st.radio('分析塗層',MAIN_COATS,horizontal=True,key='t5_defect_coat')
+    layer=layer_items[layer_items['塗層'].eq(coat)]
+    st.markdown('#### 改善前後異常率對比圖')
+    decision_show(st,task5_comparison_fig(go,layer,phases,coat,'dumbbell'),'t5_dumbbell')
+    st.caption('空心點＝改善前、實心點＝改善後；綠線下降、紅線上升。N為各期全部已知試塗次數；相關試塗率非當次NG率。')
+    st.markdown('#### 各異常項目改善成效（%）')
+    decision_show(st,task5_comparison_fig(go,layer,phases,coat,'relative'),'t5_relative')
+    st.caption('相對改善＝（改善前相關率－改善後相關率）／改善前相關率×100%。首期0%的新增項目不計相對改善；未記錄不等於零缺陷。')
+    if not layer.empty:
+        st.dataframe(task5_compare(layer,phases).round(2),hide_index=True,use_container_width=True)
     with st.expander('歷史補列核對與全部異常明細'):
         st.dataframe(d['異常明細'],hide_index=True,use_container_width=True,
             column_config={DATE:st.column_config.DatetimeColumn(format='YYYY-MM-DD')})
@@ -4442,9 +4611,22 @@ def task5_view(st,go,g,tq,phases):
         st.caption('歷史規則命中但已有同項紀錄者不另增一筆；新增補列僅在Task 5分析塗層歸面漆，原始塗層仍為未指定。原試塗結果及訂單類型不變。')
     st.download_button('下載 Task 5 綜合改善分析 Excel',excel_bytes({
         '總覽':summary,'面漆底漆改善比較':layer_compare,'塗層試塗率':layers,'重點改善比較':task5_compare(key,phases),'各異常改善比較':compare,
-        '各異常試塗率':rate,'Pareto':p,'異常明細':d['異常明細'],
+        '各異常試塗率':rate,'分層異常試塗率':layer_items,'月別試塗與停機':monthly,'Pareto':p,'異常明細':d['異常明細'],
         '逐次試塗核對':d['試塗'],'統計規則':pd.DataFrame({'規則':[TASK5_NOTE]})}),
         '43CP_PVF_Task5_綜合改善分析.xlsx',key='t5_excel')
+    st.subheader('Task 5｜獨立分析報告輸出')
+    st.caption('獨立PPT包含整體效率、面漆／底漆試塗負荷、月別完整趨勢、各期Pareto、兩層異常率及相對改善幅度。')
+    sig=hashlib.sha256((APP_VERSION+str(windows)+summary.to_json(force_ascii=False)+layer_items.to_json(force_ascii=False)+
+        monthly.to_json(force_ascii=False)+p.to_json(force_ascii=False)+layers.to_json(force_ascii=False)).encode()).hexdigest()
+    if st.button('產生 Task 5 綜合改善 PPT',type='primary',key='t5_ppt_create'):
+        try:
+            with st.spinner('建立 Task 5 高解析PPT…'):
+                st.session_state['pvf_task5_ppt']=(sig,task5_ppt_report(d,layer_items,monthly,phases,windows))
+        except Exception as ex: st.error('Task 5 PPT產生失敗：'+str(ex))
+    saved=st.session_state.get('pvf_task5_ppt')
+    if saved and saved[0]==sig:
+        st.download_button('下載 Task 5 PPT',saved[1],'43CP_PVF_Task5_綜合改善成效.pptx',
+            mime='application/vnd.openxmlformats-officedocument.presentationml.presentation',type='primary',key='t5_ppt_download')
 
 
 def main():
@@ -4755,7 +4937,7 @@ def main():
     elif page==pages[3]:
         report_view(st,g,tq,phases,windows,prod_faults)
     elif task5:
-        task5_view(st,go,g,tq,phases)
+        task5_view(st,go,g,tq,phases,windows)
 
 
 if __name__=='__main__': main()
