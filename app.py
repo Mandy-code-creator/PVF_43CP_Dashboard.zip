@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–4 V41.0'
+APP_VERSION='Task1–5 V42.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -4257,6 +4257,183 @@ def report_view(st,g,tq,phases,windows,prod):
         st.download_button('下載 PPT 簡報',old[1],'43CP_PVF_一般訂單_改善成效.pptx',mime='application/vnd.openxmlformats-officedocument.presentationml.presentation',type='primary')
 
 
+# Task 5: historical Multi-PASS repair context, deliberately isolated
+# from the evidence-based Task 1–4 classification and report.
+TASK5_CUTOFF=dt.date(2024,8,30)
+TASK5_TARGETS=('針孔','凹點')
+TASK5_SCOPE='一般＋多PASS'
+TASK5_RULE='歷史多PASS補列（依確認規則，非當次NG證據）'
+TASK5_NOTE='2024/08/30（含）前，多PASS每一已知試塗補列針孔、凹點各1次；若同次已記錄同項則不重複。2024/08/31起僅採既有試塗紀錄。補列屬歷史處理原因，非獨立缺陷檢驗或當次NG證據。'
+
+def task5_default_windows(lo,hi):
+    return [(min(lo,TASK5_CUTOFF),TASK5_CUTOFF),
+            (TASK5_CUTOFF+dt.timedelta(days=1),max(hi,TASK5_CUTOFF+dt.timedelta(days=1)))]
+
+def task5_item(value):
+    # Traditional/Simplified labels for the two explicitly confirmed items.
+    return str(value).strip().replace('针孔','針孔').replace('凹点','凹點')
+
+def task5_data(g,tq,phases):
+    """One physical trial key in denominator; one trial×item in numerator.
+    Preserve the original order type and outcome, including OK/unknown.
+    No new trials, no assignment of historical reasons to an unverified coat."""
+    ev=g[g['訂單類型'].isin([NORMAL,MULTI])].drop_duplicates('事件編號')
+    b=tq['逐次異常明細'].copy().drop_duplicates(TRIAL_KEY)
+    b=b[b['事件編號'].isin(ev['事件編號'])&b['改善階段'].isin(phases)].copy()
+    b['訂單類型']=b['事件編號'].map(ev.set_index('事件編號')['訂單類型'])
+    dates=pd.to_datetime(b[DATE],errors='coerce').dt.normalize()
+    eligible=b['訂單類型'].eq(MULTI)&dates.le(pd.Timestamp(TASK5_CUTOFF))
+    b['歷史多PASS規則命中']=eligible
+    f=tq['已定位異常來源'].copy()
+    fields=TRIAL_KEY+['異常項目','來源','原始塗層','判定依據','歷史規則命中']
+    existing={}
+    keys=set(b[TRIAL_KEY].itertuples(index=False,name=None))
+    valid=set(b.loc[eligible,TRIAL_KEY].itertuples(index=False,name=None))
+    for _,r in f.iterrows():
+        k=tuple(r[c] for c in TRIAL_KEY)
+        if k not in keys or pd.isna(r['異常內容']): continue
+        item=task5_item(r['異常內容'])
+        if not item: continue
+        rec=existing.setdefault((*k,item),{**dict(zip(TRIAL_KEY,k)),'異常項目':item,
+            '來源':'原試塗紀錄','原始塗層':[],'判定依據':[],'歷史規則命中':False})
+        for col,in_col in [('原始塗層','異常塗層'),('判定依據','判定依據')]:
+            val=r.get(in_col,'')
+            if pd.notna(val) and str(val) and str(val) not in rec[col]:
+                rec[col].append(str(val))
+    for k in valid:
+        for item in TASK5_TARGETS:
+            if (*k,item) in existing:
+                existing[(*k,item)]['歷史規則命中']=True
+                continue
+            existing[(*k,item)]={**dict(zip(TRIAL_KEY,k)),'異常項目':item,
+                '來源':TASK5_RULE,'原始塗層':['未指定'],'判定依據':[TASK5_NOTE],'歷史規則命中':True}
+    records=[]
+    for rec in existing.values():
+        row=dict(rec)
+        for col in ['原始塗層','判定依據']: row[col]='；'.join(row[col])
+        records.append(row)
+    hits=pd.DataFrame(records,columns=fields).merge(
+        b[[c for c in TRIAL_KEY+[DATE,'改善階段','訂單類型','訂單號碼','試塗結果','面漆代碼'] if c in b]],
+        on=TRIAL_KEY,how='inner',validate='many_to_one')
+    hits=hits.sort_values([DATE,*TRIAL_KEY,'異常項目']).reset_index(drop=True)
+    items=sorted(set(hits['異常項目'])|set(TASK5_TARGETS))
+    summary=[]; rates=[]; key_rates=[]; pareto=[]
+    def ntr(d): return len(d[TRIAL_KEY].drop_duplicates())
+    def rate(k,n): return 100*k/n if n else np.nan
+    for ph in phases:
+        bs=b[b['改善階段'].eq(ph)]; hs=hits[hits['改善階段'].eq(ph)]
+        es=ev[ev['改善階段'].eq(ph)]
+        n=len(bs); target=hs[hs['異常項目'].isin(TASK5_TARGETS)]
+        new=hs[hs['來源'].eq(TASK5_RULE)]
+        related=ntr(hs); targetn=ntr(target)
+        _,_,paired,minutes,avg=paired_stop_totals(matched_downtime_rows(es,bs))
+        summary.append({'改善階段':ph,'實際已知試塗次數':n,
+             '一般訂單試塗':int(bs['訂單類型'].eq(NORMAL).sum()),'多PASS試塗':int(bs['訂單類型'].eq(MULTI).sum()),
+             '歷史規則命中試塗':int(bs['歷史多PASS規則命中'].sum()),'新增補列異常項次':len(new),
+             '任一異常相關試塗次數':related,'任一異常相關試塗率 (%)':rate(related,n),
+             '針孔或凹點相關試塗次數':targetn,'針孔或凹點相關試塗率 (%)':rate(targetn,n),
+             '原始結果未確認試塗':int((~bs['試塗結果'].isin(['OK','NG'])).sum()),
+             '試塗次數待確認案件':int(es['試塗次數'].isna().sum()),
+             '可配對試塗次數':paired,'可配對停機 (min)':minutes,'平均停機 (min/次)':avg})
+        for name,k in [('任一異常相關',related),('針孔或凹點相關',targetn)]:
+            key_rates.append({'項目':name,'改善階段':ph,'相關次數':k,'已知總試塗次數':n,'相關試塗率 (%)':rate(k,n)})
+        for name in items:
+            h=hs[hs['異常項目'].eq(name)]; k=len(h)
+            rates.append({'項目':name,'改善階段':ph,'相關次數':k,'已知總試塗次數':n,
+                          '相關試塗率 (%)':rate(k,n),'原紀錄次數':int(h['來源'].eq('原試塗紀錄').sum()),
+                          '歷史補列次數':int(h['來源'].eq(TASK5_RULE).sum())})
+        counts=hs.groupby('異常項目').size().rename('次數').reset_index()
+        if not counts.empty:
+            counts=counts.sort_values(['次數','異常項目'],ascending=[False,True]).reset_index(drop=True)
+            counts['占比 (%)']=100*counts['次數']/counts['次數'].sum()
+            counts['累積占比 (%)']=(100*counts['次數'].cumsum()/counts['次數'].sum()).clip(0,100)
+            counts.loc[counts.index[-1],'累積占比 (%)']=100.
+            counts['改善階段']=ph
+            pareto.append(counts)
+    return {'試塗':b,'異常明細':hits,'總覽':pd.DataFrame(summary),
+            '重點率':pd.DataFrame(key_rates),'各項率':pd.DataFrame(rates),
+            'Pareto':pd.concat(pareto,ignore_index=True) if pareto else pd.DataFrame(columns=['異常項目','次數','占比 (%)','累積占比 (%)','改善階段'])}
+
+def task5_compare(frame,phases):
+    rows=[]
+    for name,h in frame.groupby('項目',sort=False):
+        a,z=h.set_index('改善階段').reindex(phases).iloc[[0,-1]].to_dict('records')
+        r0,r1=a['相關試塗率 (%)'],z['相關試塗率 (%)']
+        good=pd.notna(r0) and pd.notna(r1)
+        row={'異常項目':name}
+        for ph,r in zip([phases[0],phases[-1]],[a,z]):
+            row[ph]=f"{int(r['相關次數'])}/{int(r['已知總試塗次數'])} ({r['相關試塗率 (%)']:.2f}%)" if pd.notna(r['相關試塗率 (%)']) else '—'
+        row['增減（百分點）']=r1-r0 if good else np.nan
+        row['相對下降 (%)']=100*(r0-r1)/r0 if good and r0>0 else np.nan
+        row['判讀']=('資料不足' if not good else '末期未記錄／未補列' if r0>0 and r1==0 else
+                     '下降' if r1<r0 else '上升' if r1>r0 else '無變化')
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+def task5_rate_fig(go,frame,phases,title,items):
+    if not items or not frame['相關試塗率 (%)'].notna().any(): return None
+    fig=go.Figure()
+    for ph,color in zip(phases,['#64748b','#32978c']):
+        q=frame[frame['改善階段'].eq(ph)].set_index('項目').reindex(items)
+        v=q['相關試塗率 (%)']; k=q['相關次數']; n=q['已知總試塗次數']
+        labels=[f'{r:.2f}% ({int(a)}/{int(b)})' if pd.notna(r) and b>0 else '' for r,a,b in zip(v,k,n)]
+        fig.add_bar(name=ph,y=items,x=v,orientation='h',marker_color=color,text=labels,
+                    textposition='outside',textangle=0,cliponaxis=False,
+                    hovertemplate='%{y}<br>%{text}<extra>%{fullData.name}</extra>')
+    fig.update_layout(title=dict(text=title,x=.5),barmode='group',template='plotly_white',
+        height=max(300,65*len(items)+130),margin=dict(l=30,r=160,t=92,b=45),
+        legend=dict(orientation='h',x=.5,xanchor='center',y=1.04,yanchor='bottom'),
+        font=dict(family='Microsoft JhengHei, Noto Sans CJK TC, Arial',size=13))
+    fig.update_xaxes(range=[0,110],tickvals=[0,20,40,60,80,100],ticksuffix='%',title='相關試塗率（%）',automargin=True)
+    fig.update_yaxes(categoryorder='array',categoryarray=items[::-1],automargin=True)
+    return fig
+
+def task5_view(st,go,g,tq,phases):
+    st.header('Task 5｜一般＋多PASS 綜合改善成效')
+    st.caption(TASK5_NOTE)
+    if tq['逐次異常明細'].empty:
+        st.info('期間內無已知試塗次數；請先於Task 1核對。'); return
+    d=task5_data(g,tq,phases)
+    summary=d['總覽']; key=d['重點率']; rate=d['各項率']; p=d['Pareto']
+    st.subheader('整體改善成效')
+    # Transpose for compact, readable comparison rather than a wide data grid.
+    fields=['實際已知試塗次數','一般訂單試塗','多PASS試塗','歷史規則命中試塗','新增補列異常項次',
+            '試塗次數待確認案件','可配對試塗次數','可配對停機 (min)','平均停機 (min/次)']
+    compact=summary.set_index('改善階段').reindex(phases)[fields].T
+    compact=compact.reset_index().rename(columns={'index':'指標'})
+    for ph in phases:
+        compact[ph]=[('—' if pd.isna(v) else f'{v:.2f}' if field=='平均停機 (min/次)' else f'{v:g}')
+                     for field,v in zip(compact['指標'],compact[ph])]
+    st.dataframe(compact,hide_index=True,use_container_width=True)
+    st.caption('總試塗分母＝一般訂單＋多PASS已知實際試塗次數；同次處理兩種缺陷，分母仍為1次。停機平均使用有效配對時間與試塗次數。')
+    decision_show(st,task5_rate_fig(go,key,phases,'改善前後｜整體及針孔／凹點相關試塗率',
+        ['任一異常相關','針孔或凹點相關']),'t5_key_rates')
+    st.dataframe(task5_compare(key,phases).round(2),hide_index=True,use_container_width=True)
+    st.caption('相關試塗率包含異常處理目的與歷史補列，不等於實際NG率；末期未記錄不代表已證實零缺陷。')
+    st.subheader('異常項目 Pareto｜改善前後')
+    for ph in phases:
+        h=p[p['改善階段'].eq(ph)]
+        decision_show(st,coating_pareto_fig(go,h,TASK5_SCOPE,ph,'相關試塗項次'),'t5_pareto_'+ph)
+    st.caption('Pareto分母為異常項次總和，不是試塗總次數；同一次可有不同項目，同項只計一次。各階段累積比例為100%。')
+    st.subheader('各異常項目改善前後｜以實際試塗為分母')
+    rank=rate.groupby('項目')['相關試塗率 (%)'].max().sort_values(ascending=False)
+    items=list(TASK5_TARGETS)+[x for x in rank.index if x not in TASK5_TARGETS][:10]
+    decision_show(st,task5_rate_fig(go,rate,phases,'各異常相關試塗率｜重點項目',items),'t5_item_rates')
+    compare=task5_compare(rate,phases)
+    st.dataframe(compare.round(2),hide_index=True,use_container_width=True)
+    st.caption('圖固定保留針孔、凹點，其餘依兩期最高相關率選前10項；完整項目與相對下降見表。樣本量差異及歷史補列規則須納入判讀。')
+    with st.expander('歷史補列核對與全部異常明細'):
+        st.dataframe(d['異常明細'],hide_index=True,use_container_width=True,
+            column_config={DATE:st.column_config.DatetimeColumn(format='YYYY-MM-DD')})
+        st.dataframe(rate.round(2),hide_index=True,use_container_width=True)
+        st.caption('歷史規則命中但已有同項紀錄者不另增一筆；補列不指定塗層。原試塗結果及訂單類型不變。')
+    st.download_button('下載 Task 5 綜合改善分析 Excel',excel_bytes({
+        '總覽':summary,'重點改善比較':task5_compare(key,phases),'各異常改善比較':compare,
+        '各異常試塗率':rate,'Pareto':p,'異常明細':d['異常明細'],
+        '逐次試塗核對':d['試塗'],'統計規則':pd.DataFrame({'規則':[TASK5_NOTE]})}),
+        '43CP_PVF_Task5_綜合改善分析.xlsx',key='t5_excel')
+
+
 def main():
     import streamlit as st
     import plotly.graph_objects as go
@@ -4264,7 +4441,7 @@ def main():
     st.markdown("<style>[data-testid='stMainBlockContainer'], .main .block-container {max-width: 100%; padding-left: 2rem; padding-right: 2rem;}</style>", unsafe_allow_html=True)
     st.title('43CP PVF｜試塗與生產品質改善分析')
     st.caption(f'{APP_VERSION}｜分析範圍：43CP PVF 試塗與生產備註；可獨立或合併分析兩種來源。')
-    pages=['Task 1｜資料整理與確認','Task 2｜試塗效率改善分析','Task 3｜塗層品質改善分析','Task 4｜分析報告輸出']
+    pages=['Task 1｜資料整理與確認','Task 2｜試塗效率改善分析','Task 3｜塗層品質改善分析','Task 4｜分析報告輸出','Task 5｜一般＋多PASS綜合改善成效']
     page=st.radio('功能導覽',pages,index=0,horizontal=True,key='task1_nav',label_visibility='collapsed')
     st.divider()
     with st.sidebar:
@@ -4494,6 +4671,7 @@ def main():
     if ed.empty: st.warning('無納入分析的PVF紀錄。'); return
     lo,hi=ed[DATE].min().date(),ed[DATE].max().date()
     report=page==pages[3]
+    task5=page==pages[4]
     combined=report or (page==pages[2] and source=='試塗＋生產綜合')
     prod_audit=prod_faults=None
     if combined and not report and production_upload is not None:
@@ -4509,26 +4687,33 @@ def main():
         except Exception as ex: st.error(f'生產備註讀取失敗：{ex}'); return
     with st.sidebar:
         st.header('分析條件')
-        typ=NORMAL if report else ('全部訂單' if combined else st.radio('訂單類型',[NORMAL,MULTI],horizontal=True,key='task1_order_type'))
-        mode=st.radio('改善階段',['兩階段','三階段'],horizontal=True,key='task1_phase_mode')
+        typ=TASK5_SCOPE if task5 else NORMAL if report else ('全部訂單' if combined else st.radio('訂單類型',[NORMAL,MULTI],horizontal=True,key='task1_order_type'))
+        if task5:
+            st.caption('一般訂單＋多PASS全部納入；歷史補列截止日固定為2024/08/30（含）。')
+            mode='兩階段'
+            defaults=task5_default_windows(lo,hi)
+        else:
+            mode=st.radio('改善階段',['兩階段','三階段'],horizontal=True,key='task1_phase_mode')
+            defaults=default_phase_windows(lo,hi,mode)
         phases=[A,B] if mode=='兩階段' else [A,'第一階段改善後','第二階段改善後']
-        defaults=default_phase_windows(lo,hi,mode); windows=[]
+        windows=[]
         for i,(phase,w) in enumerate(zip(phases,defaults)):
             st.markdown('**'+phase+'**')
             c1,c2=st.columns(2)
-            start=c1.text_input('開始日期',w[0].strftime('%Y/%m/%d'),key=f't1_start_{fileid}_{mode}_{i}')
-            end=c2.text_input('結束日期',w[1].strftime('%Y/%m/%d'),key=f't1_end_{fileid}_{mode}_{i}')
+            prefix='t5' if task5 else 't1'
+            start=c1.text_input('開始日期',w[0].strftime('%Y/%m/%d'),key=f'{prefix}_start_{fileid}_{mode}_{i}')
+            end=c2.text_input('結束日期',w[1].strftime('%Y/%m/%d'),key=f'{prefix}_end_{fileid}_{mode}_{i}')
             try: windows.append((manual_date(start),manual_date(end)))
             except (ValueError,OverflowError): windows.append((None,None))
         tops=primers=passes=[]
-        if not combined:
+        if not (combined or task5):
             with st.expander('篩選色號／工序'):
                 tops=st.multiselect('面漆代碼',sorted(set(ed['面漆代碼'].fillna(''))-{''}))
                 primers=st.multiselect('正面底漆代碼',sorted(set(ed['底漆代碼'].fillna(''))-{''}))
                 passes=st.multiselect('PASS類別',sorted(ed.loc[ed['訂單類型'].eq(typ),'PASS類別'].dropna().unique()))
     if not all(w[0] and w[1] and w[0]<=w[1] for w in windows) or not all(windows[i][1]<windows[i+1][0] for i in range(len(windows)-1)):
         st.error('請輸入正確日期（YYYY/MM/DD），各改善期間不得重疊。'); return
-    g=ed.copy() if combined and not report else ed[ed['訂單類型'].eq(typ)].copy()
+    g=ed[ed['訂單類型'].isin([NORMAL,MULTI])].copy() if task5 else ed.copy() if combined and not report else ed[ed['訂單類型'].eq(typ)].copy()
     if tops: g=g[g['面漆代碼'].isin(tops)]
     if primers: g=g[g['底漆代碼'].isin(primers)]
     if passes: g=g[g['PASS類別'].isin(passes)]
@@ -4556,6 +4741,8 @@ def main():
         else: task3_view(st,go,tq,phases,coating_quality(tq,phases))
     elif page==pages[3]:
         report_view(st,g,tq,phases,windows,prod_faults)
+    elif task5:
+        task5_view(st,go,g,tq,phases)
 
 
 if __name__=='__main__': main()
