@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 
-APP_VERSION='Task1–5 V45.0'
+APP_VERSION='Task1–5 V46.0'
 
 
 REMARK='產線備註說明'; DATE='生產日期'; MIN='停機時間(分)'
@@ -4265,6 +4265,11 @@ TASK5_SCOPE='一般＋多PASS'
 TASK5_RULE='歷史多PASS補列（依確認規則，非當次NG證據）'
 TASK5_NOTE='2024/08/30（含）前，多PASS每一已知試塗補列針孔、凹點各1次；若同次已記錄同項則不重複。2024/08/31起僅採既有試塗紀錄。新增補列依表面缺陷分析假設歸入面漆 Topcoat（非原始塗層證據）；非獨立缺陷檢驗或當次NG證據。'
 
+# Task 5 only: selectable monitoring categories, not proven root causes.
+TASK5_FOCUS_DEFAULT=('針孔','凹點','流動性不佳','黏度過高','黏度過低','黏度異常（方向未註明）',
+                    '髮絲紋','縮孔','橘皮','流掛','火山孔','氣泡','浮色')
+TASK5_FOCUS_NOTE='依選定塗料品質／搖變性相關項目追蹤，非根因證實。各期分母為全部已知試塗；同次同層只計一次。歷史補列規則不變。'
+
 def task5_default_windows(lo,hi):
     return [(min(lo,TASK5_CUTOFF),TASK5_CUTOFF),
             (TASK5_CUTOFF+dt.timedelta(days=1),max(hi,TASK5_CUTOFF+dt.timedelta(days=1)))]
@@ -4466,7 +4471,81 @@ def task5_pareto_fig(go,p,phase):
     if fig is not None: fig.update_layout(title_text=f'{phase}｜異常 Pareto（{int(h["次數"].sum())} 項次）')
     return fig
 
-def task5_ppt_report(d,layer_items,monthly,phases,windows):
+def task5_focus_data(d,layer_items,phases,selected):
+    # Filter only the numerator. Never modify the physical trial denominator.
+    selected=list(dict.fromkeys(selected))
+    h=d['異常明細']; b=d['試塗']
+    h=h[h['異常項目'].isin(selected)].copy()
+    rows=[]; pareto=[]
+    for ph in phases:
+        hs=h[h['改善階段'].eq(ph)]
+        n=len(b[b['改善階段'].eq(ph)][TRIAL_KEY].drop_duplicates())
+        for coat in MAIN_COATS:
+            layers=set(TRIAL_LAYERS[coat])
+            m=hs[hs['分析塗層'].map(lambda v:bool(layers.intersection(str(v).split('；')))).astype(bool)]
+            k=len(m[TRIAL_KEY].drop_duplicates())
+            rows.append({'項目':coat,'改善階段':ph,'相關次數':k,'已知總試塗次數':n,
+                '相關試塗率 (%)':100*k/n if n else np.nan,
+                '歷史補列相關試塗次數':len(m[m['來源'].eq(TASK5_RULE)][TRIAL_KEY].drop_duplicates())})
+        counts=hs.groupby('異常項目').size().rename('次數').reset_index()
+        if not counts.empty:
+            counts=counts.sort_values(['次數','異常項目'],ascending=[False,True]).reset_index(drop=True)
+            counts['占比 (%)']=100*counts['次數']/counts['次數'].sum()
+            counts['累積占比 (%)']=(100*counts['次數'].cumsum()/counts['次數'].sum()).clip(0,100)
+            counts.loc[counts.index[-1],'累積占比 (%)']=100.
+            counts['改善階段']=ph
+            pareto.append(counts)
+    return {'選定項目':selected,'異常明細':h,
+        '塗層率':pd.DataFrame(rows),
+        '各項率':d['各項率'][d['各項率']['項目'].isin(selected)].copy(),
+        '分層率':layer_items[layer_items['項目'].isin(selected)].copy(),
+        'Pareto':pd.concat(pareto,ignore_index=True) if pareto else d['Pareto'].iloc[:0].copy()}
+
+def task5_focus_pareto_fig(go,focus,ph):
+    p=focus['Pareto']
+    fig=task5_pareto_fig(go,p,ph)
+    if fig is not None:
+        fig.update_layout(title_text=f'{ph}｜搖變性相關異常 Pareto（{int(p.loc[p["改善階段"].eq(ph),"次數"].sum())} 項次）')
+    return fig
+
+def task5_focus_view(st,go,d,layer_items,phases):
+    st.subheader('塗料品質改善成效｜搖變性')
+    st.caption('重點追蹤針孔、凹點及流動性、黏度、塗膜外觀相關項目。膜厚、色差、光澤及設備類等預設不納入；外觀缺陷可能另有製程原因，請依確認結果調整。')
+    available=set(d['各項率'].loc[d['各項率']['相關次數'].gt(0),'項目'])|set(TASK5_TARGETS)
+    defaults=[x for x in TASK5_FOCUS_DEFAULT if x in available]
+    options=defaults+sorted(available-set(defaults))
+    selected=st.multiselect('搖變性／塗料品質相關異常項目',options,default=defaults,key='t5_focus_items')
+    focus=task5_focus_data(d,layer_items,phases,selected)
+    if not selected:
+        st.info('未選定項目，不顯示專項分析。')
+        return focus
+    st.caption(TASK5_FOCUS_NOTE)
+    if focus['異常明細'].empty:
+        st.info('選定項目於期間內無相關紀錄；不代表已驗證零缺陷。')
+        return focus
+    decision_show(st,task5_rate_fig(go,focus['塗層率'],phases,
+        '搖變性相關｜面漆／底漆試塗率',MAIN_COATS),'t5_focus_layers')
+    st.dataframe(task5_compare(focus['塗層率'],phases).rename(columns={'異常項目':'塗層'}).round(2),hide_index=True,use_container_width=True)
+    st.markdown('#### 搖變性相關異常 Pareto｜改善前後')
+    for ph in phases:
+        fig=task5_focus_pareto_fig(go,focus,ph)
+        if fig is None: st.caption(ph+'：選定項目無異常紀錄。')
+        else: decision_show(st,fig,'t5_focus_pareto_'+ph)
+    st.caption('Pareto占比依選定異常項次重新計算；累積比例100%。不能視為試塗率。')
+    coat=st.radio('專項分析塗層',MAIN_COATS,horizontal=True,key='t5_focus_coat')
+    q=focus['分層率'][focus['分層率']['塗層'].eq(coat)]
+    if q.empty: st.info('此塗層無選定項目相關紀錄。')
+    else:
+        st.markdown('#### 改善前後異常相關試塗率對比')
+        decision_show(st,task5_comparison_fig(go,q,phases,coat+'｜搖變性相關','dumbbell'),'t5_focus_dumbbell')
+        st.markdown('#### 各異常項目改善成效（%）')
+        decision_show(st,task5_comparison_fig(go,q,phases,coat+'｜搖變性相關','relative'),'t5_focus_relative')
+        st.caption('正值＝相對下降；負值＝上升。改善前0%不計相對改善；未記錄不代表實際零缺陷。')
+        st.dataframe(task5_compare(q,phases).round(2),hide_index=True,use_container_width=True)
+    return focus
+
+
+def task5_ppt_report(d,layer_items,monthly,phases,windows,focus=None):
     """Independent Task 5 export with the same Plotly figures as the App."""
     from pptx import Presentation
     from pptx.util import Inches,Pt
@@ -4552,6 +4631,28 @@ def task5_ppt_report(d,layer_items,monthly,phases,windows):
                   '（改善前相關率－改善後相關率）／改善前相關率×100%；首期0%無法算相對變化；新項與不變見對比圖。')
         _,excluded=task5_comparison_data(q,phases)
         if not excluded.empty:table(coat+'｜無法比較項目',excluded,'無有效分母，不將缺少資料視為0%。')
+    if focus is not None and focus['選定項目']:
+        sl=slide('塗料品質改善｜搖變性專項分析')
+        txt(sl,.72,1.22,11.86,.55,'本次分析選定項目',22,bold=True)
+        txt(sl,.72,1.95,11.86,2.20,'、'.join(focus['選定項目']),18)
+        txt(sl,.72,4.30,11.86,1.50,TASK5_FOCUS_NOTE,17,gray)
+        if focus['異常明細'].empty:
+            txt(sl,.72,5.84,11.86,.55,'選定項目無相關紀錄；不代表已驗證零缺陷。',16,gray)
+        else:
+            chart('搖變性相關｜面漆與底漆試塗率',
+                  task5_rate_fig(go,focus['塗層率'],phases,'搖變性相關｜面漆／底漆試塗率',MAIN_COATS),
+                  '分母＝各期全部已知試塗；同次同層只計一次。歷史補列規則不變；相關非根因證實。')
+            for ph in phases:
+                fig=task5_focus_pareto_fig(go,focus,ph)
+                if fig is not None:
+                    chart(ph+'｜搖變性相關異常 Pareto',fig,'以選定異常項次為分母重新計算占比；非試塗率。')
+            for coat in MAIN_COATS:
+                q=focus['分層率'][focus['分層率']['塗層'].eq(coat)]
+                for kind,title,note in [
+                    ('dumbbell','搖變性相關｜異常率對比','分母＝各期全部已知試塗；綠線下降、紅線上升。未記錄不代表零缺陷。'),
+                    ('relative','搖變性相關｜改善成效（%）','正值下降、負值上升；改善前0%不計相對變化。')]:
+                    for suffix,fig in task5_compare_pages(go,q,phases,coat+'｜搖變性相關',kind):
+                        chart(coat+'｜'+title+suffix,fig,note)
     out=io.BytesIO();prs.save(out);return out.getvalue()
 
 
@@ -4604,6 +4705,8 @@ def task5_view(st,go,g,tq,phases,windows):
     st.caption('相對改善＝（改善前相關率－改善後相關率）／改善前相關率×100%。首期0%的新增項目不計相對改善；未記錄不等於零缺陷。')
     if not layer.empty:
         st.dataframe(task5_compare(layer,phases).round(2),hide_index=True,use_container_width=True)
+    st.divider()
+    focus=task5_focus_view(st,go,d,layer_items,phases)
     with st.expander('歷史補列核對與全部異常明細'):
         st.dataframe(d['異常明細'],hide_index=True,use_container_width=True,
             column_config={DATE:st.column_config.DatetimeColumn(format='YYYY-MM-DD')})
@@ -4612,16 +4715,20 @@ def task5_view(st,go,g,tq,phases,windows):
     st.download_button('下載 Task 5 綜合改善分析 Excel',excel_bytes({
         '總覽':summary,'面漆底漆改善比較':layer_compare,'塗層試塗率':layers,'重點改善比較':task5_compare(key,phases),'各異常改善比較':compare,
         '各異常試塗率':rate,'分層異常試塗率':layer_items,'月別試塗與停機':monthly,'Pareto':p,'異常明細':d['異常明細'],
-        '逐次試塗核對':d['試塗'],'統計規則':pd.DataFrame({'規則':[TASK5_NOTE]})}),
+        '逐次試塗核對':d['試塗'],'統計規則':pd.DataFrame({'規則':[TASK5_NOTE,TASK5_FOCUS_NOTE]}),
+        '搖變性選定項目':pd.DataFrame({'選定項目':focus['選定項目']}),
+        '搖變性塗層率':focus['塗層率'] if focus['選定項目'] else focus['塗層率'].iloc[:0],
+        '搖變性各項率':focus['各項率'],'搖變性分層率':focus['分層率'],
+        '搖變性Pareto':focus['Pareto'],'搖變性明細':focus['異常明細']}),
         '43CP_PVF_Task5_綜合改善分析.xlsx',key='t5_excel')
     st.subheader('Task 5｜獨立分析報告輸出')
-    st.caption('獨立PPT包含整體效率、面漆／底漆試塗負荷、月別完整趨勢、各期Pareto、兩層異常率及相對改善幅度。')
+    st.caption('獨立PPT包含整體效率、面漆／底漆試塗負荷、月別完整趨勢、各期Pareto、兩層異常率及相對改善幅度，並附目前選定的搖變性專項分析。')
     sig=hashlib.sha256((APP_VERSION+str(windows)+summary.to_json(force_ascii=False)+layer_items.to_json(force_ascii=False)+
-        monthly.to_json(force_ascii=False)+p.to_json(force_ascii=False)+layers.to_json(force_ascii=False)).encode()).hexdigest()
+        monthly.to_json(force_ascii=False)+p.to_json(force_ascii=False)+layers.to_json(force_ascii=False)+str(focus['選定項目'])).encode()).hexdigest()
     if st.button('產生 Task 5 綜合改善 PPT',type='primary',key='t5_ppt_create'):
         try:
             with st.spinner('建立 Task 5 高解析PPT…'):
-                st.session_state['pvf_task5_ppt']=(sig,task5_ppt_report(d,layer_items,monthly,phases,windows))
+                st.session_state['pvf_task5_ppt']=(sig,task5_ppt_report(d,layer_items,monthly,phases,windows,focus=focus))
         except Exception as ex: st.error('Task 5 PPT產生失敗：'+str(ex))
     saved=st.session_state.get('pvf_task5_ppt')
     if saved and saved[0]==sig:
